@@ -1,0 +1,18 @@
+[package]
+name = "schema-forge-sqlite"
+version = "0.18.1"
+edition = "2021"
+
+[dependencies]
+schema-forge-core = { path = "../schema-forge-core" }
+schema-forge-backend = { path = "../schema-forge-backend" }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+tracing = "0.1"
+arc-swap = "1.9.1"
+tokio = { version = "1", features = ["macros", "sync"] }
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "sqlite", "json", "chrono", "uuid"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
