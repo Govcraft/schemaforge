@@ -53,6 +53,12 @@ pub async fn run(
     //    `load_svc_config` already propagates Figment errors verbatim.
     let mut svc_config = load_svc_config(global)?;
     let db_params = resolve_db_params(&svc_config)?;
+    // acton-service has no built-in SQLite pool; clear `[database]` after
+    // resolving SQLite parameters so ServiceBuilder never attempts to connect
+    // a PostgreSQL/MSSQL pool against a SQLite URL.
+    if matches!(db_params, DbParams::Sqlite(_)) {
+        svc_config.database = None;
+    }
     let storage_config = svc_config.custom.schema_forge.storage.clone();
 
     // 2. Parse schemas from the schema directory
@@ -636,6 +642,15 @@ pub async fn run(
         .with_actor::<schema_forge_acton::ExportRateLimiter>()
         .with_actor::<schema_forge_acton::InvitationCleanupActor>()
         .with_routes(routes);
+    #[cfg(feature = "sqlite")]
+    let builder = if let Some(engine) = connected.sqlite_engine {
+        builder.with_readiness_check("sqlite", move || {
+            let engine = engine.clone();
+            async move { check_sqlite_readiness(&engine).await }
+        })
+    } else {
+        builder
+    };
     let service = if use_revocation {
         builder.with_token_revocation(token_revocation).build()
     } else {
@@ -818,6 +833,13 @@ fn resolve_revocation_namespace<'a>(
     let Some(config) = config else {
         return Ok("schemaforge");
     };
+    if matches!(database, DbParams::Sqlite(_)) {
+        return Err(CliError::Config {
+            message: "[revocation] is not supported with SQLite under acton-service 0.47; \
+                      omit [revocation] to use built-in SQLite revocation in the 'schemaforge' namespace"
+                .into(),
+        });
+    }
     if !matches!(
         (config.backend, database),
         (RevocationBackend::Surrealdb, DbParams::Surrealdb(_))
@@ -829,6 +851,32 @@ fn resolve_revocation_namespace<'a>(
         });
     }
     Ok(&config.namespace)
+}
+
+#[cfg(feature = "sqlite")]
+async fn check_sqlite_readiness(
+    engine: &schema_forge_sqlite::SqliteEngine,
+) -> acton_service::checks::CheckOutcome {
+    match engine.begin_read().await {
+        Ok(mut tx) => match schema_forge_sqlite::sqlx::query_scalar::<_, i64>("SELECT 1")
+            .fetch_one(&mut *tx)
+            .await
+        {
+            Ok(1) => {
+                let _ = tx.commit().await;
+                acton_service::checks::CheckOutcome::Ready
+            }
+            Ok(_) => acton_service::checks::CheckOutcome::Unready(
+                "SQLite readiness query returned unexpected result".into(),
+            ),
+            Err(_) => {
+                acton_service::checks::CheckOutcome::Unready("SQLite readiness query failed".into())
+            }
+        },
+        Err(_) => {
+            acton_service::checks::CheckOutcome::Unready("SQLite database is unavailable".into())
+        }
+    }
 }
 
 /// Connected backend: the type-erased schema/entity backend plus the
@@ -844,6 +892,8 @@ struct ConnectedBackend {
     backend: Arc<dyn DynForgeBackend>,
     entity_store: Arc<dyn schema_forge_backend::DynEntityStore>,
     token_revocation: Arc<dyn acton_service::middleware::TokenRevocation>,
+    #[cfg(feature = "sqlite")]
+    sqlite_engine: Option<schema_forge_sqlite::SqliteEngine>,
 }
 
 /// Attempt a single connection to the configured backend.
@@ -851,14 +901,18 @@ async fn connect_once(
     db_params: &DbParams,
     revocation_namespace: &str,
 ) -> Result<ConnectedBackend, CliError> {
-    #[cfg(any(feature = "surrealdb", feature = "postgres", feature = "mssql"))]
+    let _ = revocation_namespace;
+    #[cfg(any(
+        feature = "surrealdb",
+        feature = "postgres",
+        feature = "mssql",
+        feature = "sqlite"
+    ))]
     let namespace =
         acton_service::middleware::revocation::RevocationNamespace::new(revocation_namespace)
             .map_err(|error| CliError::Server {
                 message: error.to_string(),
             })?;
-    #[cfg(not(any(feature = "surrealdb", feature = "postgres", feature = "mssql")))]
-    let _ = revocation_namespace;
     match db_params {
         #[cfg(feature = "surrealdb")]
         DbParams::Surrealdb(p) => {
@@ -883,6 +937,8 @@ async fn connect_once(
                 backend: backend.clone(),
                 entity_store: backend,
                 token_revocation,
+                #[cfg(feature = "sqlite")]
+                sqlite_engine: None,
             })
         }
         #[cfg(feature = "postgres")]
@@ -903,6 +959,29 @@ async fn connect_once(
                 backend: backend.clone(),
                 entity_store: backend,
                 token_revocation,
+                #[cfg(feature = "sqlite")]
+                sqlite_engine: None,
+            })
+        }
+        #[cfg(feature = "sqlite")]
+        DbParams::Sqlite(p) => {
+            let backend = schema_forge_sqlite::SqliteBackend::connect(&p.url)
+                .await
+                .map_err(|e| CliError::Server {
+                    message: format!("SQLite connection failed: {e}"),
+                })?;
+            let backend = Arc::new(backend);
+            let sqlite_engine = backend.engine().clone();
+            let token_revocation =
+                Arc::new(schema_forge_acton::revocation::SqliteTokenRevocation::new(
+                    sqlite_engine.clone(),
+                    namespace,
+                ));
+            Ok(ConnectedBackend {
+                backend: backend.clone(),
+                entity_store: backend,
+                token_revocation,
+                sqlite_engine: Some(sqlite_engine),
             })
         }
         #[cfg(feature = "mssql")]
@@ -923,11 +1002,16 @@ async fn connect_once(
                 backend: backend.clone(),
                 entity_store: backend,
                 token_revocation,
+                #[cfg(feature = "sqlite")]
+                sqlite_engine: None,
             })
         }
         #[allow(unreachable_patterns)]
         other => Err(CliError::Config {
-            message: format!("backend '{}' is not enabled in this build", other.url()),
+            message: format!(
+                "backend '{}' is not enabled in this build",
+                other.redacted_url()
+            ),
         }),
     }
 }
@@ -1248,6 +1332,8 @@ fn build_meta_info(db_params: &DbParams) -> Arc<schema_forge_acton::MetaInfo> {
         DbParams::Surrealdb(_) => ("surrealdb", "SurrealDB 3.3+"),
         #[cfg(feature = "postgres")]
         DbParams::Postgres(_) => ("postgres", "PostgreSQL"),
+        #[cfg(feature = "sqlite")]
+        DbParams::Sqlite(_) => ("sqlite", "SQLite"),
         #[cfg(feature = "mssql")]
         DbParams::Mssql(_) => ("mssql", "Microsoft SQL Server"),
         #[allow(unreachable_patterns)]
@@ -1297,6 +1383,44 @@ mod resolve_tests {
             ..config
         };
         assert!(super::resolve_revocation_namespace(Some(&mismatch), &database).is_err());
+
+        let sqlite = crate::config::DbParams::Sqlite(crate::config::SqliteParams {
+            url: "sqlite::memory:".into(),
+        });
+        assert_eq!(
+            super::resolve_revocation_namespace(None, &sqlite).unwrap(),
+            "schemaforge"
+        );
+        let err = super::resolve_revocation_namespace(Some(&mismatch), &sqlite).unwrap_err();
+        assert!(err.to_string().contains("omit [revocation]"));
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn sqlite_readiness_probe_reports_ready_then_unready_after_close() {
+        let engine = schema_forge_sqlite::SqliteEngine::connect_in_memory()
+            .await
+            .unwrap();
+        assert_eq!(
+            super::check_sqlite_readiness(&engine).await,
+            acton_service::checks::CheckOutcome::Ready
+        );
+        engine.close().await;
+        assert!(matches!(
+            super::check_sqlite_readiness(&engine).await,
+            acton_service::checks::CheckOutcome::Unready(_)
+        ));
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn sqlite_meta_info_reports_sqlite_backend() {
+        let params = crate::config::DbParams::Sqlite(crate::config::SqliteParams {
+            url: "sqlite::memory:".to_owned(),
+        });
+        let info = super::build_meta_info(&params);
+        assert_eq!(info.backend, "sqlite");
+        assert_eq!(info.backend_label, "SQLite");
     }
 
     #[test]

@@ -13,6 +13,7 @@ schema-forge-dsl = { path = "../schema-forge-dsl" }
 schema-forge-backend = { version = "0.23.0", path = "../schema-forge-backend", optional = true }
 schema-forge-surrealdb = { path = "../schema-forge-surrealdb", optional = true }
 schema-forge-postgres = { path = "../schema-forge-postgres", optional = true }
+schema-forge-sqlite = { path = "../schema-forge-sqlite", optional = true }
 schema-forge-acton = { version = "0.50.3", path = "../schema-forge-acton", optional = true }
 clap = { version = "4", features = ["derive", "env", "string"] }
 clap_complete = "4"
@@ -53,6 +54,7 @@ default = ["surrealdb"]
 surrealdb = ["server", "dep:schema-forge-surrealdb", "schema-forge-acton/surrealdb", "acton-service/surrealdb"]
 test-surrealdb = ["surrealdb", "schema-forge-surrealdb/test-support"]
 postgres = ["server", "dep:schema-forge-postgres", "schema-forge-acton/postgres", "acton-service/database"]
+sqlite = ["server", "dep:schema-forge-sqlite", "schema-forge-acton/sqlite"]
 mssql = ["server", "dep:schema-forge-mssql", "acton-service/mssql"]
 # Federal-grade build: routes rustls, sqlx, reqwest, and tonic through
 # aws-lc-rs compiled against the FIPS-validated AWS-LC C library.

@@ -54,18 +54,26 @@ pub struct PostgresParams {
     pub url: String,
 }
 
+/// SQLite-specific connection parameters resolved from svc_config + CLI flags.
+#[derive(Debug, Clone)]
+pub struct SqliteParams {
+    pub url: String,
+}
+
 /// Microsoft SQL Server parameters from acton-service's canonical database section.
 #[derive(Debug, Clone)]
 pub struct MssqlParams {
     pub config: acton_service::config::DatabaseConfig,
 }
 
-/// Resolved backend connection parameters. PostgreSQL is selected by URL
-/// scheme and SQL Server by its ADO-style connection string.
+/// Resolved backend connection parameters. PostgreSQL and SQLite are selected
+/// by URL scheme, SQL Server by its ADO-style connection string, and SurrealDB
+/// by `[surrealdb]` or its WebSocket/HTTP URL.
 #[derive(Debug, Clone)]
 pub enum DbParams {
     Surrealdb(SurrealDbParams),
     Postgres(PostgresParams),
+    Sqlite(SqliteParams),
     Mssql(MssqlParams),
 }
 
@@ -80,12 +88,16 @@ impl DbParams {
         match self {
             DbParams::Surrealdb(p) => &p.url,
             DbParams::Postgres(p) => &p.url,
+            DbParams::Sqlite(p) => &p.url,
             DbParams::Mssql(p) => &p.config.url,
         }
     }
 }
 
 fn redact_connection_url(value: &str) -> String {
+    if is_sqlite_url(value) {
+        return redact_sqlite_url(value);
+    }
     let Ok(mut url) = reqwest::Url::parse(value) else {
         return "(configured database)".into();
     };
@@ -98,6 +110,20 @@ fn redact_connection_url(value: &str) -> String {
     url.set_query(None);
     url.set_fragment(None);
     url.to_string()
+}
+
+fn redact_sqlite_url(value: &str) -> String {
+    let trimmed = value.trim();
+    let base = trimmed.split(['?', '#']).next().unwrap_or("");
+    if base.is_empty() || base.contains('@') {
+        return "(configured database)".into();
+    }
+    if let Ok(parsed) = reqwest::Url::parse(base) {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return "(configured database)".into();
+        }
+    }
+    base.to_string()
 }
 
 impl std::fmt::Display for DbParams {
@@ -119,6 +145,7 @@ impl std::fmt::Display for DbParams {
                 )
             }
             DbParams::Postgres(_) => write!(f, "postgres {}", self.redacted_url()),
+            DbParams::Sqlite(_) => write!(f, "sqlite {}", self.redacted_url()),
             DbParams::Mssql(_) => write!(f, "mssql {}", self.redacted_url()),
         }
     }
@@ -239,7 +266,8 @@ fn apply_cli_overrides(
     global: &GlobalOpts,
 ) -> Result<(), CliError> {
     if let Some(cli_url) = global.db_url.as_deref() {
-        if is_postgres_url(cli_url) || is_mssql_connection_string(cli_url) {
+        if is_postgres_url(cli_url) || is_sqlite_url(cli_url) || is_mssql_connection_string(cli_url)
+        {
             apply_cli_database_url(svc, cli_url);
         } else {
             apply_cli_surrealdb_url(svc, cli_url);
@@ -332,25 +360,31 @@ fn apply_cli_surrealdb_naming(
 /// Read the resolved backend parameters out of `svc`.
 ///
 /// Selection rule:
-/// - `[database]` with a PostgreSQL URL → PostgreSQL.
+/// - `[database]` with a SQLite URL (`sqlite:` / `file:`) → SQLite.
 /// - `[database]` with an ADO connection string → Microsoft SQL Server.
+/// - `[database]` with a PostgreSQL URL → PostgreSQL.
 /// - `[surrealdb]` present → SurrealDB.
 /// - Both present → error (ambiguous; the operator must remove one).
 /// - Neither present → SurrealDB at [`DEFAULT_DEV_SURREALDB_URL`] for
 ///   developer ergonomics. This matches the pre-#47 fallback.
 pub fn resolve_db_params(svc: &Config<SchemaForgeConfig>) -> Result<DbParams, CliError> {
-    let has_pg = svc.database.is_some();
+    let has_sql = svc.database.is_some();
     let has_surreal = surrealdb_section_present(svc);
 
-    if has_pg && has_surreal {
+    if has_sql && has_surreal {
         return Err(CliError::Config {
-            message: "config has both [database] (postgres) and [surrealdb] sections; \
+            message: "config has both [database] and [surrealdb] sections; \
                       keep only one or override with --db-url"
                 .to_string(),
         });
     }
 
     if let Some(db) = &svc.database {
+        if is_sqlite_url(&db.url) {
+            return Ok(DbParams::Sqlite(SqliteParams {
+                url: db.url.clone(),
+            }));
+        }
         if is_mssql_connection_string(&db.url) {
             return Ok(DbParams::Mssql(MssqlParams { config: db.clone() }));
         }
@@ -404,6 +438,15 @@ fn default_dev_surrealdb_params() -> SurrealDbParams {
 /// Detect PostgreSQL URLs by scheme.
 pub fn is_postgres_url(url: &str) -> bool {
     url.starts_with("postgres://") || url.starts_with("postgresql://")
+}
+
+/// Detect SQLite URLs by scheme (`sqlite:`, `sqlite://`, `file:`, or `:memory:`).
+///
+/// Does not match SurrealDB (`ws://`, `wss://`, `http://`, `https://`),
+/// PostgreSQL (`postgres://`, `postgresql://`), or MSSQL ADO strings.
+pub fn is_sqlite_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower == ":memory:" || lower.starts_with("sqlite:") || lower.starts_with("file:")
 }
 
 /// Whether a value uses Tiberius' ADO-style SQL Server connection syntax.
@@ -707,7 +750,9 @@ mod tests {
                 assert_eq!(p.namespace, DEFAULT_SURREALDB_NAMESPACE);
                 assert_eq!(p.database, DEFAULT_SURREALDB_DATABASE);
             }
-            DbParams::Postgres(_) | DbParams::Mssql(_) => panic!("expected SurrealDB default"),
+            DbParams::Postgres(_) | DbParams::Sqlite(_) | DbParams::Mssql(_) => {
+                panic!("expected SurrealDB default")
+            }
         }
     }
 
@@ -767,6 +812,56 @@ mod tests {
             panic!("expected Postgres");
         };
         assert_eq!(p.url, "postgres://u:p@h/db");
+    }
+
+    #[test]
+    fn sqlite_urls_are_detected_and_round_trip_through_resolver() {
+        for url in [
+            ":memory:",
+            "sqlite://./dev.db",
+            "sqlite:///var/lib/schemaforge/app.db",
+            "sqlite::memory:",
+            "sqlite://:memory:?cache=shared",
+            "SQLITE://./UPPER.DB",
+            "file:./local.db?mode=rwc",
+        ] {
+            assert!(is_sqlite_url(url), "expected SQLite URL: {url}");
+            let svc = Config::<SchemaForgeConfig> {
+                database: Some(pg_section(url)),
+                ..Config::default()
+            };
+            let DbParams::Sqlite(p) = resolve_db_params(&svc).unwrap() else {
+                panic!("expected SQLite for {url}");
+            };
+            assert_eq!(p.url, url);
+        }
+        for other in [
+            "postgres://localhost/db",
+            "postgresql://localhost/db",
+            "ws://localhost:8000",
+            "wss://localhost:8000",
+            "http://localhost:8000",
+            "https://localhost:8000",
+            "Server=sql01;Database=forge",
+        ] {
+            assert!(!is_sqlite_url(other), "unexpected SQLite match: {other}");
+        }
+    }
+
+    #[test]
+    fn cli_db_url_routes_sqlite_into_database_section() {
+        let mut svc: Config<SchemaForgeConfig> = Config::default();
+        let global = GlobalOpts {
+            db_url: Some("sqlite://./app.db?mode=rwc".into()),
+            ..empty_global()
+        };
+        apply_cli_overrides(&mut svc, &global).unwrap();
+        let db = svc.database.as_ref().expect("database section created");
+        assert_eq!(db.url, "sqlite://./app.db?mode=rwc");
+        let DbParams::Sqlite(p) = resolve_db_params(&svc).unwrap() else {
+            panic!("expected SQLite params");
+        };
+        assert_eq!(p.url, "sqlite://./app.db?mode=rwc");
     }
 
     #[test]
@@ -944,5 +1039,36 @@ mod connection_redaction_tests {
             redact_connection_url("not a URL with SECRET"),
             "(configured database)"
         );
+        for (raw, expected) in [
+            (":memory:", ":memory:"),
+            ("sqlite::memory:", "sqlite::memory:"),
+            ("sqlite://:memory:?cache=shared", "sqlite://:memory:"),
+            (
+                "sqlite:///var/lib/schemaforge/app.db?mode=rwc#frag",
+                "sqlite:///var/lib/schemaforge/app.db",
+            ),
+            ("sqlite://./dev.db?token=SECRET", "sqlite://./dev.db"),
+            (
+                "  sqlite://./dev.db?token=SECRET#frag  ",
+                "sqlite://./dev.db",
+            ),
+            ("file:./dev.db?mode=ro&secret=SECRET", "file:./dev.db"),
+            ("file://user:SECRET@/tmp/db", "(configured database)"),
+            (
+                "  file://user:SECRET@/nonexistent.db?mode=ro  ",
+                "(configured database)",
+            ),
+            ("sqlite://user:SECRET@./dev.db", "(configured database)"),
+            (
+                "sqlite://user:SECRET@/var/lib/app.db",
+                "(configured database)",
+            ),
+            ("sqlite:user:SECRET@host/db", "(configured database)"),
+        ] {
+            let sqlite = DbParams::Sqlite(SqliteParams { url: raw.into() });
+            assert_eq!(sqlite.redacted_url(), expected, "raw={raw:?}");
+            assert!(!sqlite.to_string().contains("SECRET"), "raw={raw:?}");
+            assert_eq!(sqlite.to_string(), format!("sqlite {expected}"));
+        }
     }
 }

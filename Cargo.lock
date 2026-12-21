@@ -6860,6 +6860,7 @@ dependencies = [
  "schema-forge-mssql",
  "schema-forge-postgres",
  "schema-forge-signing",
+ "schema-forge-sqlite",
  "schema-forge-surrealdb",
  "serde",
  "serde_json",
