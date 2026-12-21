@@ -543,3 +543,66 @@ pub async fn exercise_crud(f: &Fixture) {
     assert!(event.get("entity").is_none());
     assert!(!event.to_string().contains("stored-secret"));
 }
+
+/// Shared CRUD, reconciled create-intent deduplication, and field-filter SSE contract.
+#[allow(dead_code)]
+pub async fn exercise_reconciled_create_intent_events<B: SchemaBackend + EntityStore + 'static>(
+    backend: Arc<B>,
+) {
+    let f = fixture_backend(backend.clone(), enabled()).await;
+    backend
+        .prepare_record_revisions(&schema_forge_core::types::SchemaName::new("Note").unwrap())
+        .await
+        .unwrap();
+    exercise_crud(&f).await;
+    let mut body = connect(&f.app, "").await;
+    let fields = serde_json::json!({"title":"Intent create", "category":"books", "kept":false});
+    let receipt = json(
+        request(
+            &f.app,
+            "POST",
+            "/schemas/Note/create-intents",
+            fields.clone(),
+        )
+        .await,
+    )
+    .await;
+    let id = receipt["id"].as_str().unwrap();
+    for attempt in 0..2 {
+        let response = f
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/schemas/Note/entities")
+                    .header("content-type", "application/json")
+                    .header("create-intent", id)
+                    .body(Body::from(serde_json::json!({"fields":fields}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            if attempt == 0 {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            }
+        );
+        let detail = json(response).await;
+        if attempt == 0 {
+            let (_, event) = change(&mut body).await;
+            assert_eq!(event["entity"], detail);
+            assert_eq!(event["actor"], "user:alice");
+        }
+    }
+    assert!(
+        frame(&mut body).await.contains("keep-alive"),
+        "reconciliation must not publish a duplicate create"
+    );
+    drop(body);
+    exercise_readable_field_filters(&f).await;
+    exercise_conditional_field_filters(&f).await;
+}
