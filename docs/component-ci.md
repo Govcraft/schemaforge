@@ -73,8 +73,9 @@ toolchains, and CI policy changes select the complete suite.
 | Package versions and changelog only | Metadata, CI policy tests, formatting |
 | Code generation or site templates | Portable tooling and generated-site browser smoke |
 | Ordinary CLI command | Portable tooling and server CLI tests without a database engine |
-| Runtime route | Portable runtime, PostgreSQL, SurrealDB, browser smoke |
+| Runtime route | Portable runtime, PostgreSQL, SQLite, SurrealDB, browser smoke |
 | PostgreSQL backend | PostgreSQL and portable runtime |
+| SQLite backend | SQLite and portable runtime |
 | SurrealDB backend | SurrealDB and browser smoke |
 | MSSQL backend | SQL Server integration and Windows compilation |
 | Shared core, authorization, configuration, dependencies | Complete validation |
@@ -135,7 +136,8 @@ cargo clippy -p schema-forge-acton --no-default-features --all-targets -- -D war
 Real SurrealDB-backed runtime integration targets require `test-surrealdb`.
 GraphQL, OAuth, and event integration targets also require their respective
 extension features. Full validation explicitly enables those features and retains
-the PostgreSQL disposable-namespace tests, SQL Server tests, and CEL proofs.
+the PostgreSQL disposable-namespace tests, containerless bundled SQLite tests,
+SQL Server tests, and CEL proofs.
 
 ```sh
 cargo nextest run -p schema-forge-acton --features test-surrealdb,graphql,oauth,sse
@@ -172,8 +174,8 @@ a candidate tooling binary from another commit.
 - `full-validation.yml` runs selected reusable suites and rejects failed or
   unexpectedly skipped selected jobs. Its inputs default to full validation.
 - `component-checks.yml` runs portable tooling, runtime, or server CLI tests and lints, plus tooling doctests.
-- `postgres-conditional.yml`, `surrealdb-runtime.yml`, and `mssql-integration.yml`
-  validate real backend graphs independently.
+- `postgres-conditional.yml`, `sqlite-integration.yml`, `surrealdb-runtime.yml`,
+  and `mssql-integration.yml` validate real backend graphs independently.
 - `site-e2e.yml` validates generation and browser behavior.
 - `cel-kani.yml` validates scalar proofs.
 - `release.yml` calls full validation before building and signing the release matrix.
@@ -244,6 +246,28 @@ features=schema-forge-cli/postgres,schema-forge-cli/oauth,schema-forge-cli/sse
 cargo nextest run --locked -p schema-forge-postgres -p schema-forge-acton -p schema-forge-cli --no-default-features --features "$features"
 cargo nextest run --locked -p schema-forge-postgres -p schema-forge-acton -p schema-forge-cli --no-default-features --features "$features" --run-ignored only -E 'package(schema-forge-postgres) | (package(schema-forge-acton) & binary(/^postgres_/))'
 cargo clippy --locked -p schema-forge-postgres -p schema-forge-acton -p schema-forge-cli --no-default-features --features "$features" --all-targets -- -D warnings
+```
+
+## SQLite validation ownership
+
+`sqlite-integration.yml` mirrors `postgres-conditional.yml` without an external
+database service container because `schema-forge-sqlite` statically compiles
+bundled SQLite (`sqlx-sqlite` / `libsqlite3-sys` `bundled`).
+
+- **Main job (`sqlite-extensions`)**: verifies `scripts/ci/check_sqlite_graph.py --extensions enabled`
+  (no SurrealDB, PostgreSQL, or MSSQL crates or features; `acton-service` free of
+  competing DB features; bundled SQLite enabled; zero SQLx TLS/Ring provider leaks),
+  runs all un-ignored storage, concurrency, conditional, create-intent, Cedar read,
+  CLI, and six `sqlite_*` runtime integration targets in one `cargo nextest` pass,
+  and runs `cargo clippy --all-targets -- -D warnings`.
+- **Parallel opt-out job (`sqlite-no-extensions`)**: verifies
+  `scripts/ci/check_sqlite_graph.py --extensions disabled`, runs extension-disabled
+  behavior checks, and lints all targets with warnings denied.
+
+```sh
+features=schema-forge-cli/sqlite,schema-forge-cli/oauth,schema-forge-cli/sse
+cargo nextest run --locked -p schema-forge-sqlite -p schema-forge-acton -p schema-forge-cli --no-default-features --features "$features"
+cargo clippy --locked -p schema-forge-sqlite -p schema-forge-acton -p schema-forge-cli --no-default-features --features "$features" --all-targets -- -D warnings
 ```
 
 The other suites retain distinct evidence: portable compilation and doctests,

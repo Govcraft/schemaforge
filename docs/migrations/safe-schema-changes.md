@@ -15,11 +15,15 @@ It remains valid after the rename and can stay in signed schema artifacts.
 The old name must identify exactly one removed field. A source and destination
 that both already exist, a missing source and destination, duplicate sources,
 and self-renames are rejected before migration. PostgreSQL also renames generated indexes and CHECK/foreign-key constraints,
-allowing later modifier and enum changes. SurrealDB preserves the full field
-definition during its transactional copy. SQL Server renames keys in its tagged
-JSON payloads; all steps execute in one transaction and destination collisions
-roll back the whole plan. Context-free SurrealDB SQL generation refuses renames
-because preserving constraints requires stored schema metadata.
+allowing later modifier and enum changes. SQLite folds renames and paired
+constraint/type/default changes into a single coalesced 12-step shadow-table
+rebuild inside one transaction, recreating canonical index, unique, and `CHECK`
+constraint names, preserving existing table triggers, and validating foreign
+keys with `PRAGMA foreign_key_check` before commit. SurrealDB preserves the
+full field definition during its transactional copy. SQL Server renames keys in
+its tagged JSON payloads; all steps execute in one transaction and destination
+collisions roll back the whole plan. Context-free SurrealDB SQL generation
+refuses renames because preserving constraints requires stored schema metadata.
 
 Without this declaration, changing a field name means removing one field and
 adding another. `apply` and `migrate --execute` require confirmation for that
@@ -46,28 +50,33 @@ bundle. Backends without atomic schema-change support refuse the operation.
 CLI batches can still commit each schema separately; use a maintenance window
 for migrations.
 
-## PostgreSQL relation integrity
+## PostgreSQL and SQLite relation integrity
 
 To-one relations use foreign keys to the target table's `id`, with restrictive
-deletion behavior. Table creation and later relation additions follow the same
-policy. Constraint installation is deferred until the referenced table exists,
-so file order and cyclic schemas work. Schema administration finishes with an
-idempotent reconciliation pass over stored metadata. `apply`,
-`migrate --execute`, and startup also repair legacy missing constraints even
-when the schema text has no changes. Read commands and connections do not run
-this repair. Dry runs do not install constraints; they do not inspect existing
-rows for orphan references.
+deletion behavior (`ON DELETE RESTRICT`). Table creation and later relation
+additions follow the same policy. Constraint installation is deferred until the
+referenced table exists, so file order and cyclic schemas work. Schema
+administration finishes with an idempotent reconciliation pass over stored
+metadata. `apply`, `migrate --execute`, and startup also repair legacy missing
+constraints even when the schema text has no changes (PostgreSQL via validated
+`ALTER TABLE` constraints; SQLite via `PRAGMA foreign_key_list` diffing,
+coalesced 12-step shadow rebuild, and `PRAGMA foreign_key_check` across the
+rebuilt table and every referencing table). Read commands and connections do not
+run this repair. Dry runs do not install constraints; they do not inspect
+existing rows for orphan references.
 
 Finalization fails if a target table is missing. An orphaned value makes
 constraint installation fail with the source schema and field; repair or remove
 that orphan and rerun the operation. Already completed migrations are not
 rolled back across the whole batch. Run migrations during a maintenance window:
-adding a validated foreign key scans existing rows and takes PostgreSQL locks.
+adding a validated foreign key scans existing rows and takes PostgreSQL locks
+(or serializes writers during the SQLite rebuild transaction).
 
 Writing a nonexistent related ID or deleting a referenced record returns HTTP
 409 `foreign_key_violation`, with schema and constraint names. It does not
-return raw SQL or row values. Existing foreign keys with default `NO ACTION`
-remain valid: these are nondeferrable and prevent referenced deletions as well.
+return raw SQL or row values. Existing PostgreSQL foreign keys with default
+`NO ACTION` remain valid: these are nondeferrable and prevent referenced
+deletions as well.
 
 ## Changing tenancy requires an explicit data migration
 
@@ -165,13 +174,15 @@ For every case, commit physical changes, validated ownership, and the canonical
 annotation update together. Other database backends require equivalent native
 DDL and metadata changes; the PostgreSQL SQL above is not portable.
 
-## Read-only PostgreSQL planning
+## Read-only PostgreSQL and SQLite planning
 
 `apply --dry-run`, `migrate` without `--execute`, and `inspect` connect without
-creating PostgreSQL bookkeeping tables. A fresh database is treated as an empty
-schema registry. An inspection role needs schema `USAGE` and `SELECT` on existing
-bookkeeping tables, but does not need `CREATE`. Normal write commands initialize
-bookkeeping as before.
+creating PostgreSQL or SQLite bookkeeping tables. A fresh database is treated
+as an empty schema registry. On PostgreSQL, an inspection role needs schema
+`USAGE` and `SELECT` on existing bookkeeping tables, but does not need `CREATE`.
+On SQLite, read-only connections open with `PRAGMA query_only = ON` without
+mutating WAL headers or creating files on disk when the target database path
+does not yet exist. Normal write commands initialize bookkeeping as before.
 
 ## Review classifications and batch preflight
 
@@ -196,10 +207,13 @@ leave earlier schemas committed; preflight is not a transaction for the batch.
 
 ## Required fields and existing rows
 
-PostgreSQL adds literal `default(...)` values inline with the new column, so
-both optional and required additions populate existing rows. Changing an
-optional field to required emits a NULL backfill before installing `NOT NULL`;
-non-NULL values remain unchanged.
+PostgreSQL and SQLite apply literal `default(...)` values to existing rows when
+adding optional or required columns, and backfill `NULL` values before
+enforcing `NOT NULL` when changing an optional field to required; non-NULL
+values remain unchanged. On SQLite, multi-step changes such as narrowing an
+enum and adding a default or `NOT NULL` constraint coalesce into one atomic
+shadow-table projection so newly added defaults never resurrect removed enum
+variants.
 
 For an existing schema, adding a required field or making an optional field
 required needs a usable literal default compatible with the declared field type

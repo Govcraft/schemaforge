@@ -1,6 +1,6 @@
 # Create reconciliation v1
 
-This opt-in PostgreSQL protocol binds one submitted create request to a server-reserved intent. The entity, its initial revision, and the committed receipt share one database transaction. Ordinary entity creation remains available without an intent.
+This opt-in protocol (supported on PostgreSQL and SQLite) binds one submitted create request to a server-reserved intent. The entity, its initial revision, and the committed receipt share one database transaction. Ordinary entity creation remains available without an intent.
 
 Only authenticated requests to hook-free schemas are supported initially. Configured schema hooks or enabled global webhooks refuse reservation and pending commitment. Receipt recovery remains available when hooks are subsequently configured. This protocol does not guarantee delivery or exactly-once execution of external effects.
 
@@ -55,4 +55,4 @@ Reservation, commitment, and receipt lookup require current create permission. R
 
 ## Operational limits
 
-Receipts are stored in a reserved internal PostgreSQL table. Expired receipts are removed in bounded batches on reservation. This contract assumes SchemaForge transactional writers and does not cover direct SQL changes to internal tables, restoring partial database state, or external hook effects. Revisions use the existing record-revision infrastructure. Capability metadata advertises `create_reconciliation.protocol = "create-intent-v1"`, PostgreSQL availability, the request header, and the two v1 windows; individual schema support still depends on its hooks and the deployment configuration.
+Receipts are stored in a reserved internal table (`_schema_create_intents` on PostgreSQL and SQLite; on SQLite, the table is `STRICT`, reservation and commitment run in serialized `BEGIN IMMEDIATE` transactions, and timestamps are sampled after acquiring the write lock). Expired receipts are removed in bounded batches on reservation. This contract assumes SchemaForge transactional writers and does not cover direct SQL changes to internal tables, restoring partial database state, or external hook effects. Revisions use the existing record-revision infrastructure. Capability metadata advertises `create_reconciliation.protocol = "create-intent-v1"`, PostgreSQL and SQLite availability, the request header, and the two v1 windows; individual schema support still depends on its hooks and the deployment configuration.
