@@ -22,7 +22,7 @@ pub mod invites_config;
 pub mod messages;
 pub mod middleware;
 pub mod oauth_config;
-#[cfg(feature = "surrealdb")]
+#[cfg(any(feature = "surrealdb", feature = "sqlite"))]
 pub mod revocation;
 pub mod routes;
 pub mod rules;

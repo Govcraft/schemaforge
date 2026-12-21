@@ -15,6 +15,7 @@ acton-service = { version = "0.47.0", default-features = false, features = ["htt
 schema-forge-dsl = { path = "../schema-forge-dsl" }
 schema-forge-surrealdb = { path = "../schema-forge-surrealdb", optional = true }
 schema-forge-postgres = { path = "../schema-forge-postgres", optional = true }
+schema-forge-sqlite = { path = "../schema-forge-sqlite", optional = true }
 async-graphql = { version = "7.2", features = ["dynamic-schema", "graphiql"], optional = true, default-features = false }
 async-graphql-axum = { version = "7.2", optional = true }
 arc-swap = "1"
@@ -57,6 +58,7 @@ sse = ["acton-service/sse"]
 oauth = ["acton-service/oauth"]
 surrealdb = ["acton-service/surrealdb", "dep:schema-forge-surrealdb"]
 postgres = ["acton-service/database", "dep:schema-forge-postgres"]
+sqlite = ["dep:schema-forge-sqlite"]
 graphql = ["dep:async-graphql", "dep:async-graphql-axum"]
 # Build aws-lc-rs against the FIPS-validated AWS-LC C library
 # (aws-lc-fips-sys) so federal deployments use NIST-certified crypto.
@@ -187,3 +189,27 @@ required-features = ["test-surrealdb"]
 [[test]]
 name = "tenant_query_field_authorization"
 required-features = ["test-surrealdb"]
+
+[[test]]
+name = "sqlite_conditional_entities"
+required-features = ["sqlite"]
+
+[[test]]
+name = "sqlite_create_intents"
+required-features = ["sqlite"]
+
+[[test]]
+name = "sqlite_entity_events"
+required-features = ["sqlite", "sse"]
+
+[[test]]
+name = "sqlite_invitation_retention"
+required-features = ["sqlite"]
+
+[[test]]
+name = "sqlite_oauth_storage"
+required-features = ["sqlite"]
+
+[[test]]
+name = "sqlite_revocation"
+required-features = ["sqlite"]

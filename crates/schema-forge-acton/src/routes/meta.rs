@@ -22,7 +22,7 @@ use serde::Serialize;
 /// HTTP layer can extract it cheaply on every request.
 #[derive(Debug, Clone, Serialize)]
 pub struct MetaInfo {
-    /// Backend identifier — one of `"surrealdb"`, `"postgres"`, `"turso"`.
+    /// Backend identifier — one of `"surrealdb"`, `"postgres"`, `"sqlite"`, `"mssql"`.
     /// Lowercase, stable: API clients should match on this token, not the
     /// human label below.
     pub backend: &'static str,
@@ -106,7 +106,7 @@ pub async fn get_meta(meta: Option<Extension<Arc<MetaInfo>>>) -> Response {
             body["capabilities"] = serde_json::json!({
                 "create_reconciliation": {
                     "protocol": "create-intent-v1",
-                    "backend_supported": info.backend == "postgres",
+                    "backend_supported": matches!(info.backend, "postgres" | "sqlite"),
                     "request_header": "Create-Intent",
                     "schema_support": "hook-free",
                     "admission_seconds": 900,
@@ -114,7 +114,7 @@ pub async fn get_meta(meta: Option<Extension<Arc<MetaInfo>>>) -> Response {
                 },
                 "conditional_entity_mutations": {
                     "protocol": "record-revision-v1",
-                    "backend_supported": info.backend == "postgres",
+                    "backend_supported": matches!(info.backend, "postgres" | "sqlite"),
                     "schema_readiness": "entity-revision-response-header",
                     "request_header": "If-Entity-Revision",
                     "response_header": "Entity-Revision"
@@ -205,7 +205,12 @@ mod tests {
 
     #[tokio::test]
     async fn metadata_distinguishes_adapter_support_from_schema_readiness() {
-        for (backend, supported) in [("postgres", true), ("surrealdb", false), ("mssql", false)] {
+        for (backend, supported) in [
+            ("postgres", true),
+            ("sqlite", true),
+            ("surrealdb", false),
+            ("mssql", false),
+        ] {
             let response = get_meta(Some(Extension(Arc::new(MetaInfo::new(
                 backend, backend, 3600,
             )))))
@@ -222,6 +227,9 @@ mod tests {
                 capability["schema_readiness"],
                 "entity-revision-response-header"
             );
+            let create_reconciliation = &body["capabilities"]["create_reconciliation"];
+            assert_eq!(create_reconciliation["backend_supported"], supported);
+            assert_eq!(create_reconciliation["protocol"], "create-intent-v1");
             assert_eq!(body["backend"], backend);
         }
     }
