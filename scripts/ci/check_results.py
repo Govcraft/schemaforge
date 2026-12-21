@@ -8,7 +8,7 @@ import sys
 
 from select_checks import SUITES
 
-VALIDATION_JOBS = ("metadata", "tooling", "runtime", "cli", "postgres", "surrealdb", "mssql", "cel", "site")
+VALIDATION_JOBS = ("metadata", "tooling", "runtime", "cli", "postgres", "sqlite", "surrealdb", "mssql", "cel", "site")
 
 
 def check_required(jobs, event="", ref=""):

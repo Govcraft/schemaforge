@@ -44,6 +44,11 @@ jobs:
             runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
+          - backend: sqlite
+            suffix: sqlite
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
           - backend: mssql
             suffix: mssql
             runner: ubuntu-24.04
@@ -61,6 +66,11 @@ jobs:
             archive: tar.gz
           - backend: postgres
             suffix: postgres
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+          - backend: sqlite
+            suffix: sqlite
             runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             archive: tar.gz

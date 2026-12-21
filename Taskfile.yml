@@ -2,8 +2,9 @@ version: '3'
 
 # Project task runner. Reflects the current shape of the repo:
 # - Binary is `schemaforge` (defined in crates/schema-forge-cli/Cargo.toml).
-# - Default backend is `surrealdb`; alternate is `postgres` (mutually
-#   exclusive with the default — opt in by setting FEATURES=postgres).
+# - Default backend is `surrealdb`; alternates are `postgres`, `sqlite`, and
+#   `mssql` (mutually exclusive with the default — opt in by setting
+#   FEATURES=postgres, FEATURES=sqlite, or FEATURES=mssql).
 # - The React `/app` surface lives in `site/`, scaffolded by
 #   `schemaforge site generate` and served by Vite. The legacy Tera +
 #   Tailwind `admin-ui` is gone; there is no embedded HTML template
@@ -11,7 +12,8 @@ version: '3'
 #   to the schemaforge-console repo.
 
 vars:
-  # Override on the CLI to swap backends, e.g. `FEATURES=postgres task serve`.
+  # Override on the CLI to swap backends, e.g. `FEATURES=sqlite task serve`
+  # or `FEATURES=postgres task serve`.
   # Empty by default → uses the crate's default features (surrealdb).
   FEATURES: ""
   PORT: 3000

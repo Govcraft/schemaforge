@@ -66,19 +66,20 @@ class ConsumerTests(unittest.TestCase):
                 self.assertEqual(self.selected(["crates/schema-forge-cli/" + path]), set(SUITES))
 
     def test_runtime_routes_and_shared_authorization(self):
-        self.assertEqual(self.selected(["crates/schema-forge-acton/src/routes/health.rs"]), {"runtime", "postgres", "surrealdb", "site"})
+        self.assertEqual(self.selected(["crates/schema-forge-acton/src/routes/health.rs"]), {"runtime", "postgres", "sqlite", "surrealdb", "site"})
         for path in ("shared_auth.rs", "authz/engine.rs", "tenancy_config.rs", "routes/creator_membership.rs"):
             with self.subTest(path=path):
                 self.assertEqual(self.selected(["crates/schema-forge-acton/src/" + path]), set(SUITES))
 
     def test_backends_and_union(self):
         self.assertEqual(self.selected(["crates/schema-forge-postgres/src/backend.rs"]), {"postgres", "runtime"})
+        self.assertEqual(self.selected(["crates/schema-forge-sqlite/src/backend.rs"]), {"sqlite", "runtime"})
         self.assertEqual(self.selected(["crates/schema-forge-surrealdb/src/backend.rs"]), {"surrealdb", "site"})
         self.assertEqual(self.selected(["crates/schema-forge-mssql/src/lib.rs"]), {"mssql"})
         self.assertEqual(self.selected(["crates/schema-forge-mssql/src/lib.rs", "crates/schema-forge-codegen/src/lib.rs"]), {"mssql", "tooling", "site"})
 
     def test_cel_selects_consumers(self):
-        self.assertEqual(self.selected(["crates/schema-forge-cel/src/lib.rs"]), {"cel", "tooling", "runtime", "postgres", "surrealdb", "site"})
+        self.assertEqual(self.selected(["crates/schema-forge-cel/src/lib.rs"]), {"cel", "tooling", "runtime", "postgres", "sqlite", "surrealdb", "site"})
 
     def test_shared_and_unknown_changes_are_broad(self):
         for path in ("crates/schema-forge-core/src/lib.rs", "crates/schema-forge-config/src/lib.rs", "rust-toolchain.toml", "scripts/tool.sh", ".github/workflows/ci.yml", "new-file"):
@@ -339,6 +340,7 @@ class GitDiffTests(unittest.TestCase):
         self.assertTrue(checks["tooling"])
         self.assertFalse(checks["runtime"])
         self.assertIn("site=true\n", output.read_text())
+        self.assertIn("sqlite=false\n", output.read_text())
         self.assertIn("mssql=false\n", output.read_text())
 
     def test_full_cli_does_not_require_base_or_git_repository(self):

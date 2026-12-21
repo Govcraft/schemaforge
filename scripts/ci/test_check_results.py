@@ -54,6 +54,11 @@ class GateTests(unittest.TestCase):
         self.assertTrue(check_validation(self.results(cli="success"), inputs))
         self.assertEqual(check_validation(self.results(cli="success", surrealdb="success"), inputs), [])
 
+    def test_sqlite_selection_requires_sqlite_job(self):
+        inputs = self.inputs(sqlite=True, runtime=True)
+        self.assertTrue(check_validation(self.results(runtime="success"), inputs))
+        self.assertEqual(check_validation(self.results(sqlite="success", runtime="success"), inputs), [])
+
     def test_metadata_always_required(self):
         for result in ("failure", "skipped", "cancelled"):
             with self.subTest(result=result):

@@ -26,6 +26,7 @@ jobs:
       runtime: ${{ steps.select.outputs.runtime }}
       cli: ${{ steps.select.outputs.cli }}
       postgres: ${{ steps.select.outputs.postgres }}
+      sqlite: ${{ steps.select.outputs.sqlite }}
       surrealdb: ${{ steps.select.outputs.surrealdb }}
       mssql: ${{ steps.select.outputs.mssql }}
       cel: ${{ steps.select.outputs.cel }}
@@ -58,12 +59,13 @@ jobs:
       runtime: ${{ needs.changes.outputs.runtime == 'true' }}
       cli: ${{ needs.changes.outputs.cli == 'true' }}
       postgres: ${{ needs.changes.outputs.postgres == 'true' }}
+      sqlite: ${{ needs.changes.outputs.sqlite == 'true' }}
       surrealdb: ${{ needs.changes.outputs.surrealdb == 'true' }}
       mssql: ${{ needs.changes.outputs.mssql == 'true' }}
       cel: ${{ needs.changes.outputs.cel == 'true' }}
       site: ${{ needs.changes.outputs.site == 'true' }}
       base: ${{ needs.changes.outputs.base }}
-      site-candidate-server: ${{ needs.changes.outputs.runtime == 'true' || needs.changes.outputs.cli == 'true' || needs.changes.outputs.surrealdb == 'true' || needs.changes.outputs.postgres == 'true' || needs.changes.outputs.mssql == 'true' }}
+      site-candidate-server: ${{ needs.changes.outputs.runtime == 'true' || needs.changes.outputs.cli == 'true' || needs.changes.outputs.surrealdb == 'true' || needs.changes.outputs.postgres == 'true' || needs.changes.outputs.sqlite == 'true' || needs.changes.outputs.mssql == 'true' }}
   required:
     name: Required CI
     needs: [changes, validation]

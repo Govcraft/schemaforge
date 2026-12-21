@@ -1,0 +1,56 @@
+name: SQLite contracts and feature isolation
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  integration:
+    name: SQLite storage, HTTP, and CLI
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_FEATURES: schema-forge-cli/sqlite,schema-forge-cli/oauth,schema-forge-cli/sse
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: sqlite-extensions
+      - name: Verify SQLite dependency isolation
+        run: |
+          cargo tree --locked -p schema-forge-cli -p schema-forge-acton --no-default-features --features "$CARGO_FEATURES" --prefix none --format '{p}|{f}' > "$RUNNER_TEMP/sqlite-graph.txt"
+          python3 scripts/ci/check_sqlite_graph.py "$RUNNER_TEMP/sqlite-graph.txt" --extensions enabled
+      - name: Test SQLite storage, HTTP, identity, events, create intents, and CLI
+        run: cargo nextest run --locked -p schema-forge-sqlite -p schema-forge-acton -p schema-forge-cli --no-default-features --features "$CARGO_FEATURES" --no-fail-fast
+      - name: Deny SQLite consumer lints
+        if: ${{ !cancelled() }}
+        run: cargo clippy --locked -p schema-forge-sqlite -p schema-forge-acton -p schema-forge-cli --no-default-features --features "$CARGO_FEATURES" --all-targets -- -D warnings
+
+  extensions-disabled:
+    name: SQLite extensions remain opt-in
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_FEATURES: schema-forge-cli/sqlite
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: sqlite-no-extensions
+      - name: Verify backend and extension isolation
+        run: |
+          cargo tree --locked -p schema-forge-cli -p schema-forge-acton --no-default-features --features "$CARGO_FEATURES" --prefix none --format '{p}|{f}' > "$RUNNER_TEMP/sqlite-graph.txt"
+          python3 scripts/ci/check_sqlite_graph.py "$RUNNER_TEMP/sqlite-graph.txt" --extensions disabled
+      - name: Test extension-disabled behavior
+        run: cargo nextest run --locked -p schema-forge-cli -p schema-forge-acton --no-default-features --features "$CARGO_FEATURES" --lib --test oauth_openapi -E 'test(export_reuses_login_response) | test(export_lists_event_stream) | test(events_route_is_absent)' --no-fail-fast
+      - name: Deny extension-disabled lints
+        if: ${{ !cancelled() }}
+        run: cargo clippy --locked -p schema-forge-cli -p schema-forge-acton --no-default-features --features "$CARGO_FEATURES" --all-targets -- -D warnings

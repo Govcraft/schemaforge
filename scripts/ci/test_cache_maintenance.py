@@ -126,11 +126,16 @@ class WarmingTests(unittest.TestCase):
 
     def test_backend_warming_matches_workflow_feature_environments_and_cache_keys(self):
         postgres = (ROOT / ".github/workflows/postgres-conditional.yml").read_text()
+        sqlite = (ROOT / ".github/workflows/sqlite-integration.yml").read_text()
         surrealdb = (ROOT / ".github/workflows/surrealdb-runtime.yml").read_text()
         for name in ("postgres", "postgres-disabled"):
             graph = GRAPHS[name]
             self.assertIn(f"CARGO_FEATURES: {graph['features']}", postgres)
             self.assertIn(f"cache-key: {graph['key']}", postgres)
+        for name in ("sqlite", "sqlite-disabled"):
+            graph = GRAPHS[name]
+            self.assertIn(f"CARGO_FEATURES: {graph['features']}", sqlite)
+            self.assertIn(f"cache-key: {graph['key']}", sqlite)
         self.assertIn(f"features={GRAPHS['surrealdb']['features']}", surrealdb)
         self.assertIn(f"cache-key: {GRAPHS['surrealdb']['key']}", surrealdb)
         mssql = (ROOT / ".github/workflows/mssql-integration.yml").read_text()
@@ -142,7 +147,7 @@ class WarmingTests(unittest.TestCase):
         self.assertEqual(len(entries), len({entry["cache_key"] for entry in entries}))
         self.assertEqual([entry["graph"] for entry in entries if entry["runner"] == "windows-2025"], ["windows"])
         for entry in entries:
-            expected = GRAPHS[entry["graph"]].get("features", "") if entry["graph"].startswith("postgres") else ""
+            expected = GRAPHS[entry["graph"]].get("features", "") if entry["graph"].startswith(("postgres", "sqlite")) else ""
             self.assertEqual(entry["cargo_features"], expected)
 
     def test_surreal_runner_dependencies_are_warmed_with_their_own_features(self):
