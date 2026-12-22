@@ -257,9 +257,12 @@ bundled SQLite (`sqlx-sqlite` / `libsqlite3-sys` `bundled`).
 - **Main job (`sqlite-extensions`)**: verifies `scripts/ci/check_sqlite_graph.py --extensions enabled`
   (no SurrealDB, PostgreSQL, or MSSQL crates or features; `acton-service` free of
   competing DB features; bundled SQLite enabled; zero SQLx TLS/Ring provider leaks),
-  runs all un-ignored storage, concurrency, conditional, create-intent, Cedar read,
-  CLI, and six `sqlite_*` runtime integration targets in one `cargo nextest` pass,
-  and runs `cargo clippy --all-targets -- -D warnings`.
+  runs all un-ignored storage, concurrency, operational resilience, property-based
+  differential (`proptest_sqlite`), conditional, create-intent, Cedar read, CLI
+  (including `sqlite_e2e`), and seven `sqlite_*` runtime integration targets
+  (including `sqlite_full_stack`) in one `cargo nextest` pass, lints all targets
+  with `cargo clippy --all-targets -- -D warnings`, and then tests and lints
+  `sqlite_graphql` under `--no-default-features --features sqlite,graphql`.
 - **Parallel opt-out job (`sqlite-no-extensions`)**: verifies
   `scripts/ci/check_sqlite_graph.py --extensions disabled`, runs extension-disabled
   behavior checks, and lints all targets with warnings denied.
@@ -268,6 +271,7 @@ bundled SQLite (`sqlx-sqlite` / `libsqlite3-sys` `bundled`).
 features=schema-forge-cli/sqlite,schema-forge-cli/oauth,schema-forge-cli/sse
 cargo nextest run --locked -p schema-forge-sqlite -p schema-forge-acton -p schema-forge-cli --no-default-features --features "$features"
 cargo clippy --locked -p schema-forge-sqlite -p schema-forge-acton -p schema-forge-cli --no-default-features --features "$features" --all-targets -- -D warnings
+cargo nextest run --locked -p schema-forge-acton --no-default-features --features sqlite,graphql --test sqlite_graphql
 ```
 
 The other suites retain distinct evidence: portable compilation and doctests,

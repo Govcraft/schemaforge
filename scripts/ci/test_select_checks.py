@@ -58,6 +58,7 @@ class ConsumerTests(unittest.TestCase):
 
     def test_cli_small_command(self):
         self.assertEqual(self.selected(["crates/schema-forge-cli/src/commands/policies.rs"]), {"tooling", "cli"})
+        self.assertEqual(self.selected(["crates/schema-forge-cli/tests/sqlite_e2e.rs"]), {"sqlite"})
 
     def test_cli_server_entry_point_and_manifest(self):
         for path in ("src/main.rs", "src/cli.rs", "src/config_tooling.rs", "src/commands/backend.rs",

@@ -262,6 +262,8 @@ def classify(paths, before=None, after=None, full=False):
             server_commands = ("serve", "apply", "migrate", "entity", "bootstrap_admin", "login", "token", "export", "inspect", "schema_update")
             if relative in broad or any(relative.startswith(f"src/commands/{name}") for name in server_commands):
                 suites = SUITES
+            elif relative.startswith("tests/sqlite_"):
+                suites = ("sqlite",)
             else:
                 suites = ("tooling", "cli")
         elif path.startswith("crates/schema-forge-acton/"):

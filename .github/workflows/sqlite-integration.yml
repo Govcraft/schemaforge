@@ -28,11 +28,17 @@ jobs:
         run: |
           cargo tree --locked -p schema-forge-cli -p schema-forge-acton --no-default-features --features "$CARGO_FEATURES" --prefix none --format '{p}|{f}' > "$RUNNER_TEMP/sqlite-graph.txt"
           python3 scripts/ci/check_sqlite_graph.py "$RUNNER_TEMP/sqlite-graph.txt" --extensions enabled
-      - name: Test SQLite storage, HTTP, identity, events, create intents, and CLI
+      - name: Test SQLite storage, HTTP, full-stack, CLI E2E, proptests, and operational resilience
         run: cargo nextest run --locked -p schema-forge-sqlite -p schema-forge-acton -p schema-forge-cli --no-default-features --features "$CARGO_FEATURES" --no-fail-fast
       - name: Deny SQLite consumer lints
         if: ${{ !cancelled() }}
         run: cargo clippy --locked -p schema-forge-sqlite -p schema-forge-acton -p schema-forge-cli --no-default-features --features "$CARGO_FEATURES" --all-targets -- -D warnings
+      - name: Test SQLite GraphQL integration
+        if: ${{ !cancelled() }}
+        run: cargo nextest run --locked -p schema-forge-acton --no-default-features --features sqlite,graphql --test sqlite_graphql --no-fail-fast
+      - name: Deny SQLite GraphQL lints
+        if: ${{ !cancelled() }}
+        run: cargo clippy --locked -p schema-forge-acton --no-default-features --features sqlite,graphql --test sqlite_graphql -- -D warnings
 
   extensions-disabled:
     name: SQLite extensions remain opt-in
