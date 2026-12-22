@@ -255,9 +255,40 @@ impl MigrationStep {
                 ..
             } => MigrationSafety::Destructive,
             Self::ChangeType {
+                old_type,
+                new_type,
                 transform: ValueTransform::Identity,
                 ..
-            } => MigrationSafety::Safe,
+            } => {
+                if is_constraint_non_tightening(old_type, new_type) {
+                    MigrationSafety::Safe
+                } else if matches!(
+                    (old_type, new_type),
+                    (FieldType::Integer(_), FieldType::Integer(_))
+                        | (FieldType::Float(_), FieldType::Float(_))
+                        | (FieldType::Bytes(_), FieldType::Bytes(_))
+                ) || matches!(
+                    (old_type, new_type),
+                    (FieldType::File(old_c), FieldType::File(new_c))
+                        if old_c.bucket == new_c.bucket
+                ) {
+                    MigrationSafety::RequiresConfirmation
+                } else {
+                    // Narrowing text max_length silently truncates on PostgreSQL
+                    // (`USING col::VARCHAR(N)`), changing File buckets breaks
+                    // existing storage references, and tightening JSON container
+                    // inner constraints is not DB-enforced on existing rows.
+                    MigrationSafety::Destructive
+                }
+            }
+            Self::ChangeType {
+                new_type:
+                    FieldType::Text(crate::types::TextConstraints {
+                        max_length: Some(_),
+                    }),
+                transform: ValueTransform::ToString,
+                ..
+            } => MigrationSafety::Destructive,
             Self::CreateSchema { .. }
             | Self::AddField { .. }
             | Self::AddIndex { .. }
@@ -1087,11 +1118,158 @@ impl DiffEngine {
                     ValueTransform::NullRemovedEnumVariants { variants: removed }
                 }
             }
+            (FieldType::Integer(_), FieldType::Integer(_))
+            | (FieldType::Float(_), FieldType::Float(_))
+            | (FieldType::Bytes(_), FieldType::Bytes(_))
+            | (
+                FieldType::Text(_) | FieldType::RichText,
+                FieldType::Text(_) | FieldType::RichText,
+            )
+            | (FieldType::Boolean, FieldType::Boolean)
+            | (FieldType::DateTime, FieldType::DateTime)
+            | (FieldType::Duration, FieldType::Duration)
+            | (FieldType::Json, FieldType::Json) => ValueTransform::Identity,
+            // FileAttachment does not persist the bucket name; switching buckets
+            // invalidates existing file references and requires a destructive migration.
+            (FieldType::File(old_c), FieldType::File(new_c)) if old_c.bucket == new_c.bucket => {
+                ValueTransform::Identity
+            }
+            // JSON containers (Array, Map, Composite) only preserve existing values
+            // as Identity when constraints are non-tightening; inner-constraint
+            // tightening is not DB-validated on existing rows and stays destructive.
+            (FieldType::Array(_), FieldType::Array(_))
+            | (FieldType::Map { .. }, FieldType::Map { .. })
+            | (FieldType::Composite(_), FieldType::Composite(_))
+                if is_constraint_non_tightening(old, new) =>
+            {
+                ValueTransform::Identity
+            }
             (FieldType::Integer(_), FieldType::Float(_)) => ValueTransform::IntegerToFloat,
             (FieldType::Float(_), FieldType::Integer(_)) => ValueTransform::FloatToInteger,
             (_, FieldType::Text(_)) => ValueTransform::ToString,
             _ => ValueTransform::SetNull,
         }
+    }
+}
+
+/// Returns `true` when an `Identity` type/constraint transition never tightens
+/// any constraint relative to `old` (every value valid under `old` remains
+/// valid under `new`).
+fn is_constraint_non_tightening(old: &FieldType, new: &FieldType) -> bool {
+    if old == new {
+        return true;
+    }
+    match (old, new) {
+        (FieldType::Integer(old_c), FieldType::Integer(new_c)) => {
+            let min_ok = match (old_c.min, new_c.min) {
+                (_, None) => true,
+                (Some(o), Some(n)) => n <= o,
+                (None, Some(_)) => false,
+            };
+            let max_ok = match (old_c.max, new_c.max) {
+                (_, None) => true,
+                (Some(o), Some(n)) => n >= o,
+                (None, Some(_)) => false,
+            };
+            min_ok && max_ok
+        }
+        (FieldType::Float(old_c), FieldType::Float(new_c)) => {
+            match (old_c.precision, new_c.precision) {
+                (_, None) => true,
+                (Some(o), Some(n)) => n >= o,
+                (None, Some(_)) => false,
+            }
+        }
+        (FieldType::Text(_) | FieldType::RichText, FieldType::Text(_) | FieldType::RichText) => {
+            let old_max = match old {
+                FieldType::Text(c) => c.max_length,
+                _ => None,
+            };
+            let new_max = match new {
+                FieldType::Text(c) => c.max_length,
+                _ => None,
+            };
+            match (old_max, new_max) {
+                (_, None) => true,
+                (Some(o), Some(n)) => n >= o,
+                (None, Some(_)) => false,
+            }
+        }
+        (FieldType::Bytes(old_c), FieldType::Bytes(new_c)) => {
+            match (old_c.max_size, new_c.max_size) {
+                (_, None) => true,
+                (Some(o), Some(n)) => n >= o,
+                (None, Some(_)) => false,
+            }
+        }
+        (FieldType::File(old_c), FieldType::File(new_c)) => {
+            let mime_ok = if new_c.mime_allowlist.is_empty() {
+                true
+            } else if old_c.mime_allowlist.is_empty() {
+                false
+            } else {
+                old_c.mime_allowlist.iter().all(|old_pat| {
+                    new_c
+                        .mime_allowlist
+                        .iter()
+                        .any(|new_pat| mime_covers(new_pat, old_pat))
+                })
+            };
+            old_c.bucket == new_c.bucket
+                && old_c.access == new_c.access
+                && new_c.max_size_bytes >= old_c.max_size_bytes
+                && mime_ok
+        }
+        (FieldType::Enum(old_v), FieldType::Enum(new_v)) => {
+            old_v.iter().all(|v| new_v.as_slice().contains(v))
+        }
+        (FieldType::Array(old_inner), FieldType::Array(new_inner)) => {
+            is_constraint_non_tightening(old_inner, new_inner)
+        }
+        (
+            FieldType::Map {
+                key: old_k,
+                value: old_v,
+            },
+            FieldType::Map {
+                key: new_k,
+                value: new_v,
+            },
+        ) => {
+            is_constraint_non_tightening(old_k, new_k) && is_constraint_non_tightening(old_v, new_v)
+        }
+        (FieldType::Composite(old_fields), FieldType::Composite(new_fields)) => {
+            let existing_ok = old_fields.iter().all(|old_f| {
+                new_fields
+                    .iter()
+                    .find(|new_f| new_f.name == old_f.name)
+                    .is_some_and(|new_f| {
+                        is_constraint_non_tightening(&old_f.field_type, &new_f.field_type)
+                            && (old_f.is_required() || !new_f.is_required())
+                    })
+            });
+            let added_optional = new_fields.iter().all(|new_f| {
+                old_fields.iter().any(|old_f| old_f.name == new_f.name) || !new_f.is_required()
+            });
+            existing_ok && added_optional
+        }
+        (FieldType::Boolean, FieldType::Boolean)
+        | (FieldType::DateTime, FieldType::DateTime)
+        | (FieldType::Duration, FieldType::Duration)
+        | (FieldType::Json, FieldType::Json) => true,
+        _ => false,
+    }
+}
+
+fn mime_covers(wider: &crate::types::MimePattern, narrower: &crate::types::MimePattern) -> bool {
+    use crate::types::MimePattern;
+    match (wider, narrower) {
+        (MimePattern::Exact(w), MimePattern::Exact(n)) => w.eq_ignore_ascii_case(n),
+        (MimePattern::Family(wf), MimePattern::Family(nf)) => wf.eq_ignore_ascii_case(nf),
+        (MimePattern::Family(wf), MimePattern::Exact(n)) => n
+            .split_once('/')
+            .is_some_and(|(prefix, _)| prefix.eq_ignore_ascii_case(wf)),
+        (MimePattern::Exact(_), MimePattern::Family(_)) => false,
     }
 }
 
@@ -1304,6 +1482,341 @@ mod tests {
                 .unwrap(),
             transform
         );
+    }
+
+    #[test]
+    fn constraint_widening_and_tightening_use_identity_and_accurate_safety() {
+        use crate::types::{BytesConstraints, FileAccess, FileConstraints, MimePattern};
+
+        let check = |old: FieldType, new: FieldType, expected_safety: MigrationSafety| {
+            let transform = DiffEngine::infer_transform(&old, &new);
+            assert_eq!(
+                transform,
+                ValueTransform::Identity,
+                "expected Identity for {old:?} -> {new:?}"
+            );
+            let step = MigrationStep::ChangeType {
+                name: FieldName::new("col").unwrap(),
+                old_type: old.clone(),
+                new_type: new.clone(),
+                transform,
+            };
+            assert_eq!(
+                step.safety(),
+                expected_safety,
+                "unexpected safety for {old:?} -> {new:?}"
+            );
+        };
+
+        // Integer range widening (Safe) vs tightening (RequiresConfirmation)
+        check(
+            FieldType::Integer(IntegerConstraints::with_range(0, 100).unwrap()),
+            FieldType::Integer(IntegerConstraints::with_range(0, 1000).unwrap()),
+            MigrationSafety::Safe,
+        );
+        check(
+            FieldType::Integer(IntegerConstraints::with_range(0, 100).unwrap()),
+            FieldType::Integer(IntegerConstraints::with_range(-50, 100).unwrap()),
+            MigrationSafety::Safe,
+        );
+        check(
+            FieldType::Integer(IntegerConstraints::with_range(0, 100).unwrap()),
+            FieldType::Integer(IntegerConstraints::unconstrained()),
+            MigrationSafety::Safe,
+        );
+        check(
+            FieldType::Integer(IntegerConstraints::with_range(0, 1000).unwrap()),
+            FieldType::Integer(IntegerConstraints::with_range(0, 100).unwrap()),
+            MigrationSafety::RequiresConfirmation,
+        );
+        check(
+            FieldType::Integer(IntegerConstraints::with_range(0, 100).unwrap()),
+            FieldType::Integer(IntegerConstraints::with_range(10, 100).unwrap()),
+            MigrationSafety::RequiresConfirmation,
+        );
+        check(
+            FieldType::Integer(IntegerConstraints::unconstrained()),
+            FieldType::Integer(IntegerConstraints::with_range(0, 100).unwrap()),
+            MigrationSafety::RequiresConfirmation,
+        );
+
+        // Text / RichText widening vs tightening
+        check(
+            FieldType::Text(TextConstraints::with_max_length(50)),
+            FieldType::Text(TextConstraints::with_max_length(255)),
+            MigrationSafety::Safe,
+        );
+        check(
+            FieldType::Text(TextConstraints::with_max_length(50)),
+            FieldType::Text(TextConstraints::unconstrained()),
+            MigrationSafety::Safe,
+        );
+        check(
+            FieldType::Text(TextConstraints::with_max_length(50)),
+            FieldType::RichText,
+            MigrationSafety::Safe,
+        );
+        check(
+            FieldType::RichText,
+            FieldType::Text(TextConstraints::unconstrained()),
+            MigrationSafety::Safe,
+        );
+        check(
+            FieldType::Text(TextConstraints::with_max_length(255)),
+            FieldType::Text(TextConstraints::with_max_length(50)),
+            MigrationSafety::Destructive,
+        );
+        check(
+            FieldType::Text(TextConstraints::unconstrained()),
+            FieldType::Text(TextConstraints::with_max_length(50)),
+            MigrationSafety::Destructive,
+        );
+        check(
+            FieldType::RichText,
+            FieldType::Text(TextConstraints::with_max_length(50)),
+            MigrationSafety::Destructive,
+        );
+        // ToString into bounded Text also risks PostgreSQL VARCHAR(N) truncation
+        let bounded_to_string = DiffEngine::diff(
+            &make_schema(
+                "T",
+                vec![FieldDefinition::new(
+                    FieldName::new("v").unwrap(),
+                    FieldType::Integer(IntegerConstraints::unconstrained()),
+                )],
+            ),
+            &make_schema(
+                "T",
+                vec![FieldDefinition::new(
+                    FieldName::new("v").unwrap(),
+                    FieldType::Text(TextConstraints::with_max_length(8)),
+                )],
+            ),
+        );
+        assert!(matches!(
+            bounded_to_string.steps.as_slice(),
+            [MigrationStep::ChangeType {
+                transform: ValueTransform::ToString,
+                ..
+            }]
+        ));
+        assert_eq!(
+            bounded_to_string.overall_safety(),
+            MigrationSafety::Destructive
+        );
+
+        // Bytes max_size widening vs tightening
+        check(
+            FieldType::Bytes(BytesConstraints::with_max_size(100)),
+            FieldType::Bytes(BytesConstraints::with_max_size(1000)),
+            MigrationSafety::Safe,
+        );
+        check(
+            FieldType::Bytes(BytesConstraints::with_max_size(100)),
+            FieldType::Bytes(BytesConstraints::unconstrained()),
+            MigrationSafety::Safe,
+        );
+        check(
+            FieldType::Bytes(BytesConstraints::with_max_size(1000)),
+            FieldType::Bytes(BytesConstraints::with_max_size(100)),
+            MigrationSafety::RequiresConfirmation,
+        );
+        check(
+            FieldType::Bytes(BytesConstraints::unconstrained()),
+            FieldType::Bytes(BytesConstraints::with_max_size(100)),
+            MigrationSafety::RequiresConfirmation,
+        );
+
+        // File constraints: same-bucket size/MIME widening (Safe) vs same-bucket tightening
+        // (RequiresConfirmation) vs bucket change (SetNull + Destructive)
+        let pdf_file = FileConstraints {
+            bucket: "docs".into(),
+            max_size_bytes: 5 * 1024 * 1024,
+            mime_allowlist: vec![MimePattern::Exact("image/png".into())],
+            access: FileAccess::Presigned,
+        };
+        let wider_file = FileConstraints {
+            bucket: "docs".into(),
+            max_size_bytes: 25 * 1024 * 1024,
+            mime_allowlist: vec![MimePattern::Family("image".into())],
+            access: FileAccess::Presigned,
+        };
+        let smaller_file = FileConstraints {
+            bucket: "docs".into(),
+            max_size_bytes: 1024,
+            mime_allowlist: vec![MimePattern::Exact("image/png".into())],
+            access: FileAccess::Presigned,
+        };
+        let other_bucket = FileConstraints {
+            bucket: "archive".into(),
+            ..pdf_file.clone()
+        };
+        let check_destructive_set_null = |old_ft: FieldType, new_ft: FieldType| {
+            let old = make_schema(
+                "T",
+                vec![FieldDefinition::new(FieldName::new("v").unwrap(), old_ft)],
+            );
+            let new = make_schema(
+                "T",
+                vec![FieldDefinition::new(FieldName::new("v").unwrap(), new_ft)],
+            );
+            let plan = DiffEngine::diff(&old, &new);
+            assert_eq!(plan.steps.len(), 1);
+            assert!(matches!(
+                &plan.steps[0],
+                MigrationStep::ChangeType {
+                    transform: ValueTransform::SetNull,
+                    ..
+                }
+            ));
+            assert_eq!(plan.overall_safety(), MigrationSafety::Destructive);
+        };
+        check(
+            FieldType::File(pdf_file.clone()),
+            FieldType::File(wider_file.clone()),
+            MigrationSafety::Safe,
+        );
+        check(
+            FieldType::File(wider_file),
+            FieldType::File(pdf_file.clone()),
+            MigrationSafety::RequiresConfirmation,
+        );
+        check(
+            FieldType::File(pdf_file.clone()),
+            FieldType::File(smaller_file),
+            MigrationSafety::RequiresConfirmation,
+        );
+        check_destructive_set_null(
+            FieldType::File(pdf_file.clone()),
+            FieldType::File(other_bucket.clone()),
+        );
+        // Even a hand-constructed Identity step changing bucket must stay Destructive
+        assert_eq!(
+            MigrationStep::ChangeType {
+                name: FieldName::new("v").unwrap(),
+                old_type: FieldType::File(pdf_file),
+                new_type: FieldType::File(other_bucket),
+                transform: ValueTransform::Identity,
+            }
+            .safety(),
+            MigrationSafety::Destructive
+        );
+
+        // Array & Map recursive constraint transitions: widening is Identity + Safe,
+        // tightening inner constraints (including Array<Text>) stays SetNull + Destructive
+        check(
+            FieldType::Array(Box::new(FieldType::Integer(
+                IntegerConstraints::with_range(0, 100).unwrap(),
+            ))),
+            FieldType::Array(Box::new(FieldType::Integer(
+                IntegerConstraints::with_range(0, 1000).unwrap(),
+            ))),
+            MigrationSafety::Safe,
+        );
+        check(
+            FieldType::Array(Box::new(FieldType::Text(TextConstraints::with_max_length(
+                32,
+            )))),
+            FieldType::Array(Box::new(FieldType::Text(TextConstraints::with_max_length(
+                128,
+            )))),
+            MigrationSafety::Safe,
+        );
+        check_destructive_set_null(
+            FieldType::Array(Box::new(FieldType::Integer(
+                IntegerConstraints::with_range(0, 1000).unwrap(),
+            ))),
+            FieldType::Array(Box::new(FieldType::Integer(
+                IntegerConstraints::with_range(0, 100).unwrap(),
+            ))),
+        );
+        check_destructive_set_null(
+            FieldType::Array(Box::new(FieldType::Text(TextConstraints::with_max_length(
+                128,
+            )))),
+            FieldType::Array(Box::new(FieldType::Text(TextConstraints::with_max_length(
+                32,
+            )))),
+        );
+        check(
+            FieldType::Map {
+                key: Box::new(FieldType::Text(TextConstraints::with_max_length(32))),
+                value: Box::new(FieldType::Integer(
+                    IntegerConstraints::with_range(0, 10).unwrap(),
+                )),
+            },
+            FieldType::Map {
+                key: Box::new(FieldType::Text(TextConstraints::unconstrained())),
+                value: Box::new(FieldType::Integer(IntegerConstraints::unconstrained())),
+            },
+            MigrationSafety::Safe,
+        );
+        check_destructive_set_null(
+            FieldType::Map {
+                key: Box::new(FieldType::Text(TextConstraints::unconstrained())),
+                value: Box::new(FieldType::Integer(
+                    IntegerConstraints::with_range(0, 100).unwrap(),
+                )),
+            },
+            FieldType::Map {
+                key: Box::new(FieldType::Text(TextConstraints::unconstrained())),
+                value: Box::new(FieldType::Integer(
+                    IntegerConstraints::with_range(0, 10).unwrap(),
+                )),
+            },
+        );
+
+        // Composite constraint widening + optional field addition (Safe) vs tightening / dropped field (Destructive)
+        let comp_v1 = FieldType::Composite(vec![
+            FieldDefinition::new(
+                FieldName::new("age").unwrap(),
+                FieldType::Integer(IntegerConstraints::with_range(0, 100).unwrap()),
+            ),
+            FieldDefinition::new(
+                FieldName::new("owner").unwrap(),
+                FieldType::Relation {
+                    target: SchemaName::new("User").unwrap(),
+                    cardinality: Cardinality::One,
+                },
+            ),
+        ]);
+        let comp_v2_wider = FieldType::Composite(vec![
+            FieldDefinition::new(
+                FieldName::new("age").unwrap(),
+                FieldType::Integer(IntegerConstraints::with_range(0, 200).unwrap()),
+            ),
+            FieldDefinition::new(
+                FieldName::new("owner").unwrap(),
+                FieldType::Relation {
+                    target: SchemaName::new("User").unwrap(),
+                    cardinality: Cardinality::One,
+                },
+            ),
+            FieldDefinition::new(
+                FieldName::new("note").unwrap(),
+                FieldType::Text(TextConstraints::unconstrained()),
+            ),
+        ]);
+        let comp_v2_tighter = FieldType::Composite(vec![
+            FieldDefinition::new(
+                FieldName::new("age").unwrap(),
+                FieldType::Integer(IntegerConstraints::with_range(0, 50).unwrap()),
+            ),
+            FieldDefinition::new(
+                FieldName::new("owner").unwrap(),
+                FieldType::Relation {
+                    target: SchemaName::new("User").unwrap(),
+                    cardinality: Cardinality::One,
+                },
+            ),
+        ]);
+        let comp_v2_dropped = FieldType::Composite(vec![FieldDefinition::new(
+            FieldName::new("other").unwrap(),
+            FieldType::Text(TextConstraints::unconstrained()),
+        )]);
+        check(comp_v1.clone(), comp_v2_wider, MigrationSafety::Safe);
+        check_destructive_set_null(comp_v1.clone(), comp_v2_tighter);
+        check_destructive_set_null(comp_v1, comp_v2_dropped);
     }
 
     #[test]

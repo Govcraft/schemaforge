@@ -91,37 +91,40 @@ pub fn migration_step_to_sql(table: &str, step: &MigrationStep) -> Vec<String> {
             new_type,
             transform,
         } => {
-            let old_is_enum = matches!(old_type, FieldType::Enum(_));
-            let new_is_enum = matches!(new_type, FieldType::Enum(_));
-            let constraint_name = format!("chk_{table}_{name}_enum");
+            let old_checks = field_check_constraints(table, name.as_ref(), old_type);
+            let new_checks = field_check_constraints(table, name.as_ref(), new_type);
+            let old_pg = field_type_to_pg(old_type);
+            let new_pg = field_type_to_pg(new_type);
+            let checks_changed = old_checks != new_checks || old_pg != new_pg;
             let mut stmts = Vec::new();
 
-            if old_is_enum {
-                stmts.push(format!(
-                    "ALTER TABLE \"{table}\" DROP CONSTRAINT IF EXISTS \"{constraint_name}\";"
-                ));
+            if checks_changed {
+                if let Some(suffix) = field_check_constraint_suffix(old_type) {
+                    let constraint_name = format!("chk_{table}_{name}_{suffix}");
+                    stmts.push(format!(
+                        "ALTER TABLE \"{table}\" DROP CONSTRAINT IF EXISTS \"{constraint_name}\";"
+                    ));
+                }
             }
 
             if let ValueTransform::NullRemovedEnumVariants { variants } = transform {
                 let literals = variants
                     .iter()
-                    .map(|v| format!("'{}'", v.replace(char::from(39), "''")))
+                    .map(|v| format!("'{}'", escape_sql_string(v)))
                     .collect::<Vec<_>>()
                     .join(", ");
                 stmts.push(format!(
                     "UPDATE \"{table}\" SET \"{name}\" = NULL WHERE \"{name}\" IN ({literals});"
                 ));
             }
-            let old_pg = field_type_to_pg(old_type);
-            let new_pg = field_type_to_pg(new_type);
             if old_pg != new_pg {
                 stmts.push(format!(
                     "ALTER TABLE \"{table}\" ALTER COLUMN \"{name}\" TYPE {new_pg} USING \"{name}\"::{new_pg};"
                 ));
             }
 
-            if new_is_enum {
-                for clause in field_check_constraints(table, name.as_ref(), new_type) {
+            if checks_changed {
+                for clause in new_checks {
                     stmts.push(format!("ALTER TABLE \"{table}\" ADD {clause};"));
                 }
             }
@@ -288,6 +291,20 @@ pub fn field_type_to_pg(field_type: &FieldType) -> String {
         FieldType::Map { .. } => "JSONB".to_string(),
         FieldType::File(_) => "JSONB".to_string(),
         _ => "TEXT".to_string(),
+    }
+}
+
+/// Return the constraint-name suffix (`chk_{table}_{field}_{suffix}`) emitted
+/// by [`field_check_constraints`] for `field_type`, if any.
+fn field_check_constraint_suffix(field_type: &FieldType) -> Option<&'static str> {
+    match field_type {
+        FieldType::Integer(IntegerConstraints { min, max }) if min.is_some() || max.is_some() => {
+            Some("range")
+        }
+        FieldType::Bytes(BytesConstraints { max_size: Some(_) }) => Some("size"),
+        FieldType::Enum(_) => Some("enum"),
+        FieldType::File(_) => Some("file"),
+        _ => None,
     }
 }
 
@@ -1191,6 +1208,61 @@ mod tests {
         let stmts = migration_step_to_sql("Thing", &step);
         assert_eq!(stmts.len(), 1);
         assert!(stmts[0].contains("ALTER COLUMN \"count\" TYPE BIGINT"));
+    }
+
+    #[test]
+    fn change_type_integer_range_and_bytes_size_regenerate_check_constraints() {
+        let widen_int = MigrationStep::ChangeType {
+            name: FieldName::new("score").unwrap(),
+            old_type: FieldType::Integer(IntegerConstraints::with_range(0, 100).unwrap()),
+            new_type: FieldType::Integer(IntegerConstraints::with_range(0, 1000).unwrap()),
+            transform: ValueTransform::Identity,
+        };
+        let stmts = migration_step_to_sql("Thing", &widen_int);
+        assert_eq!(
+            stmts,
+            vec![
+                "ALTER TABLE \"Thing\" DROP CONSTRAINT IF EXISTS \"chk_Thing_score_range\";",
+                "ALTER TABLE \"Thing\" ADD CONSTRAINT \"chk_Thing_score_range\" CHECK (\"score\" >= 0 AND \"score\" <= 1000);",
+            ]
+        );
+
+        let drop_int_range = MigrationStep::ChangeType {
+            name: FieldName::new("score").unwrap(),
+            old_type: FieldType::Integer(IntegerConstraints::with_range(0, 100).unwrap()),
+            new_type: FieldType::Integer(IntegerConstraints::unconstrained()),
+            transform: ValueTransform::Identity,
+        };
+        assert_eq!(
+            migration_step_to_sql("Thing", &drop_int_range),
+            vec!["ALTER TABLE \"Thing\" DROP CONSTRAINT IF EXISTS \"chk_Thing_score_range\";"]
+        );
+
+        let widen_bytes = MigrationStep::ChangeType {
+            name: FieldName::new("sig").unwrap(),
+            old_type: FieldType::Bytes(BytesConstraints::with_max_size(64)),
+            new_type: FieldType::Bytes(BytesConstraints::with_max_size(1024)),
+            transform: ValueTransform::Identity,
+        };
+        let bytes_stmts = migration_step_to_sql("Doc", &widen_bytes);
+        assert_eq!(bytes_stmts.len(), 2);
+        assert_eq!(
+            bytes_stmts[0],
+            "ALTER TABLE \"Doc\" DROP CONSTRAINT IF EXISTS \"chk_Doc_sig_size\";"
+        );
+        assert!(bytes_stmts[1].contains("ADD CONSTRAINT \"chk_Doc_sig_size\""));
+        assert!(bytes_stmts[1].contains("octet_length(\"sig\") <= 1024"));
+
+        let file_to_json = MigrationStep::ChangeType {
+            name: FieldName::new("attachment").unwrap(),
+            old_type: sample_file_field_type(),
+            new_type: FieldType::Json,
+            transform: ValueTransform::SetNull,
+        };
+        assert_eq!(
+            migration_step_to_sql("Deal", &file_to_json),
+            vec!["ALTER TABLE \"Deal\" DROP CONSTRAINT IF EXISTS \"chk_Deal_attachment_file\";"]
+        );
     }
 
     #[test]
