@@ -94,6 +94,7 @@ enum SchemaOp<'a> {
         name: &'a SchemaName,
         steps: &'a [MigrationStep],
         definition: Option<&'a SchemaDefinition>,
+        finalizing: bool,
     },
     Finalize,
     Migrate {
@@ -103,7 +104,12 @@ enum SchemaOp<'a> {
     StoreMetadata(&'a SchemaDefinition),
 }
 
-type CachedSchemas = (u64, HashMap<String, SchemaDefinition>);
+#[derive(Debug)]
+struct CachedSchemas {
+    generation: u64,
+    by_name: HashMap<String, (String, SchemaDefinition)>,
+    id_to_name: HashMap<SchemaId, String>,
+}
 
 /// First-class SQLite backend for SchemaForge.
 #[derive(Clone, Debug)]
@@ -280,32 +286,70 @@ impl SqliteBackend {
         Ok(())
     }
 
-    async fn cached_schema_map(&self) -> Result<Arc<Option<CachedSchemas>>, BackendError> {
+    /// Resolve the schema registry against live `_schema_metadata` rows inside
+    /// an active connection/transaction so out-of-process WAL writes (e.g. CLI
+    /// `apply` running alongside `serve`) are observed immediately while
+    /// unchanged schemas skip JSON deserialization and widget-repair logging.
+    async fn resolve_schemas_on(
+        &self,
+        conn: &mut SqliteConnection,
+    ) -> Result<Arc<Option<CachedSchemas>>, BackendError> {
         let observed_gen = self.cache_gen.load(Ordering::Acquire);
+        let raw_rows: Vec<(String, String)> = if table_exists(conn, SCHEMA_META_TABLE).await? {
+            sqlx::query_as(
+                "SELECT \"name\", \"definition\" FROM \"_schema_metadata\" ORDER BY \"name\";",
+            )
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(|e| map_query_error(e, "failed to list schema metadata"))?
+        } else {
+            Vec::new()
+        };
+
         let current = self.schema_cache.load_full();
-        if let Some((cached_gen, _)) = current.as_ref() {
-            if *cached_gen == observed_gen {
+        if let Some(cached) = current.as_ref() {
+            if cached.generation == observed_gen
+                && cached.by_name.len() == raw_rows.len()
+                && raw_rows.iter().all(|(name, raw)| {
+                    cached
+                        .by_name
+                        .get(name)
+                        .is_some_and(|(prev_raw, _)| prev_raw == raw)
+                })
+            {
                 return Ok(current);
             }
         }
-        if self.engine.is_absent_read_only() {
-            return Ok(Arc::new(Some((observed_gen, HashMap::new()))));
+
+        let mut by_name = HashMap::with_capacity(raw_rows.len());
+        let mut id_to_name = HashMap::with_capacity(raw_rows.len());
+        for (name, raw) in raw_rows {
+            let def = if let Some((_, prev_def)) = current
+                .as_ref()
+                .as_ref()
+                .and_then(|c| c.by_name.get(&name))
+                .filter(|(prev_raw, _)| prev_raw == &raw)
+            {
+                prev_def.clone()
+            } else {
+                Self::deserialize_schema_definition(&name, &raw)?
+            };
+            id_to_name.insert(def.id.clone(), name.clone());
+            by_name.insert(name, (raw, def));
         }
-        let mut tx = self.engine.begin_read().await?;
-        let fresh = Self::fetch_metadata_on(&mut tx).await;
-        let _ = tx.commit().await;
-        let map: HashMap<String, SchemaDefinition> = fresh?
-            .into_iter()
-            .map(|def| (def.name.as_str().to_owned(), def))
-            .collect();
-        let shared = Arc::new(Some((observed_gen, map)));
+
+        let shared = Arc::new(Some(CachedSchemas {
+            generation: observed_gen,
+            by_name,
+            id_to_name,
+        }));
         if self.cache_gen.load(Ordering::Acquire) == observed_gen {
             self.schema_cache.rcu(|existing| {
                 let replace = self.cache_gen.load(Ordering::Acquire) == observed_gen
                     && existing
                         .as_ref()
                         .as_ref()
-                        .is_none_or(|(prev_gen, _)| *prev_gen < observed_gen);
+                        .is_none_or(|prev| prev.generation <= observed_gen);
                 if replace {
                     Arc::clone(&shared)
                 } else {
@@ -316,25 +360,44 @@ impl SqliteBackend {
         Ok(shared)
     }
 
-    async fn resolve_schema_for_query(
+    async fn resolve_schema_on(
         &self,
+        conn: &mut SqliteConnection,
         schema_id: &SchemaId,
     ) -> Result<SchemaDefinition, BackendError> {
-        let cached = self.cached_schema_map().await?;
-        if let Some(def) = cached
-            .as_ref()
-            .as_ref()
-            .and_then(|(_, map)| map.values().find(|s| s.id == *schema_id))
-        {
-            return Ok(def.clone());
+        // Fast O(1) path: look up the cached schema name by SchemaId and validate
+        // that single `_schema_metadata` row via PK probe inside the active snapshot.
+        let observed_gen = self.cache_gen.load(Ordering::Acquire);
+        let current = self.schema_cache.load_full();
+        if let Some(cached) = current.as_ref() {
+            if cached.generation == observed_gen {
+                if let Some(name) = cached.id_to_name.get(schema_id) {
+                    if let Some((cached_raw, cached_def)) = cached.by_name.get(name) {
+                        if let Ok(Some(live_raw)) = sqlx::query_scalar::<_, String>(
+                            "SELECT \"definition\" FROM \"_schema_metadata\" WHERE \"name\" = ?1;",
+                        )
+                        .bind(name)
+                        .fetch_optional(&mut *conn)
+                        .await
+                        {
+                            if live_raw == *cached_raw {
+                                return Ok(cached_def.clone());
+                            }
+                        }
+                    }
+                }
+            }
         }
-        // Cache miss on unknown SchemaId: refresh once in case metadata changed externally.
-        self.invalidate_schema_cache();
-        let refreshed = self.cached_schema_map().await?;
-        refreshed
+
+        // Fallback: cold cache, unknown SchemaId, or row mutated/dropped out of process.
+        let schemas = self.resolve_schemas_on(conn).await?;
+        schemas
             .as_ref()
             .as_ref()
-            .and_then(|(_, map)| map.values().find(|s| s.id == *schema_id).cloned())
+            .and_then(|cached| {
+                let name = cached.id_to_name.get(schema_id)?;
+                cached.by_name.get(name).map(|(_, def)| def.clone())
+            })
             .ok_or_else(|| BackendError::QueryError {
                 message: format!("no schema found for id '{}'", schema_id.as_str()),
             })
@@ -570,7 +633,11 @@ impl SqliteBackend {
                 name,
                 steps,
                 definition,
-            } => Self::run_schema_change_on(conn, name, steps, definition, allow_rebuild).await,
+                finalizing,
+            } => {
+                Self::run_schema_change_on(conn, name, steps, definition, finalizing, allow_rebuild)
+                    .await
+            }
             SchemaOp::Finalize => {
                 let definitions = Self::fetch_metadata_on(conn).await?;
                 if needs_fk_reconciliation(conn, &definitions, true).await? {
@@ -626,6 +693,7 @@ impl SqliteBackend {
         name: &SchemaName,
         steps: &[MigrationStep],
         definition: Option<&SchemaDefinition>,
+        finalizing: bool,
         allow_rebuild: bool,
     ) -> Result<bool, BackendError> {
         ensure_no_table_name_collision(conn, name).await?;
@@ -675,11 +743,11 @@ impl SqliteBackend {
                 .map_err(|e| map_migration_error(e, "delete schema metadata"))?;
         }
 
-        if needs_fk_reconciliation(conn, &definitions, true).await? {
+        if needs_fk_reconciliation(conn, &definitions, finalizing).await? {
             if !allow_rebuild {
                 return Ok(false);
             }
-            reconcile_relation_constraints_on(conn, &definitions, true).await?;
+            reconcile_relation_constraints_on(conn, &definitions, finalizing).await?;
         }
         Ok(true)
     }
@@ -738,6 +806,25 @@ impl SchemaBackend for SqliteBackend {
                 name,
                 steps,
                 definition,
+                finalizing: true,
+            },
+            true,
+        )
+        .await
+    }
+
+    async fn apply_schema_change_deferred(
+        &self,
+        name: &SchemaName,
+        steps: &[MigrationStep],
+        definition: Option<&SchemaDefinition>,
+    ) -> Result<(), BackendError> {
+        self.run_schema_op(
+            SchemaOp::ApplyChange {
+                name,
+                steps,
+                definition,
+                finalizing: false,
             },
             true,
         )
@@ -796,11 +883,23 @@ impl SchemaBackend for SqliteBackend {
     }
 
     async fn list_schema_metadata(&self) -> Result<Vec<SchemaDefinition>, BackendError> {
-        let cached = self.cached_schema_map().await?;
-        let mut list: Vec<SchemaDefinition> = cached
+        if self.engine.is_absent_read_only() {
+            return Ok(Vec::new());
+        }
+        let mut tx = self.engine.begin_read().await?;
+        let schemas = self.resolve_schemas_on(&mut tx).await;
+        let _ = tx.commit().await;
+        let schemas = schemas?;
+        let mut list: Vec<SchemaDefinition> = schemas
             .as_ref()
             .as_ref()
-            .map(|(_, map)| map.values().cloned().collect())
+            .map(|cached| {
+                cached
+                    .by_name
+                    .values()
+                    .map(|(_, def)| def.clone())
+                    .collect()
+            })
             .unwrap_or_default();
         list.sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
         Ok(list)
@@ -817,7 +916,6 @@ impl EntityStore for SqliteBackend {
             SchemaName::new("ForgeInvitation").map_err(|error| BackendError::Internal {
                 message: error.to_string(),
             })?;
-        let definition = self.load_schema_metadata(&schema).await?;
 
         let mut args = SqliteArguments::default();
         let mut sql = String::from("UPDATE \"ForgeInvitation\" SET \"status\" = ?1");
@@ -851,6 +949,7 @@ impl EntityStore for SqliteBackend {
                     map_write_error(error, "ForgeInvitation", "transition invitation")
                 })?;
             if let Some(row) = &row {
+                let definition = Self::load_schema_metadata_on(&mut tx, schema.as_str()).await?;
                 let entity = row_to_entity(row, &schema, definition.as_ref())?;
                 Self::advance_revision(&mut tx, &entity).await?;
             }
@@ -957,11 +1056,12 @@ impl EntityStore for SqliteBackend {
     ) -> Result<Entity, BackendError> {
         let user =
             schema_forge_backend::onboarding::validate_creator_membership(entity, membership)?;
-        let schema = self.load_schema_metadata(&entity.schema).await?;
-        let membership_schema = self.load_schema_metadata(&membership.schema).await?;
 
         let mut tx = self.engine.begin_write().await?;
         let outcome = async {
+            let schema = Self::load_schema_metadata_on(&mut tx, entity.schema.as_str()).await?;
+            let membership_schema =
+                Self::load_schema_metadata_on(&mut tx, membership.schema.as_str()).await?;
             Self::require_membership_user(&mut tx, user).await?;
             let created = Self::insert_with_revision(&mut tx, entity, schema.as_ref())
                 .await?
@@ -974,11 +1074,14 @@ impl EntityStore for SqliteBackend {
     }
 
     async fn create(&self, entity: &Entity) -> Result<Entity, BackendError> {
-        let schema_def = self.load_schema_metadata(&entity.schema).await?;
         let mut tx = self.engine.begin_write().await?;
-        let outcome = Self::insert_with_revision(&mut tx, entity, schema_def.as_ref())
-            .await
-            .map(|v| v.entity);
+        let outcome = async {
+            let schema_def = Self::load_schema_metadata_on(&mut tx, entity.schema.as_str()).await?;
+            Self::insert_with_revision(&mut tx, entity, schema_def.as_ref())
+                .await
+                .map(|v| v.entity)
+        }
+        .await;
         finish_write(tx, outcome).await
     }
 
@@ -989,33 +1092,41 @@ impl EntityStore for SqliteBackend {
                 entity_id: id.to_string(),
             });
         }
-        let schema_def = self.load_schema_metadata(schema).await?;
         let table_q = quote_ident(schema.as_str());
         let sql = format!("SELECT * FROM {table_q} WHERE \"id\" = ?1;");
 
         let mut tx = self.engine.begin_read().await?;
-        let row: Option<SqliteRow> = sqlx::query(&sql)
-            .bind(id.as_str())
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| map_query_error(e, "failed to get entity"))?;
-        let _ = tx.commit().await;
-
-        match row {
-            None => Err(BackendError::EntityNotFound {
-                schema: schema.to_string(),
-                entity_id: id.to_string(),
-            }),
-            Some(row) => row_to_entity(&row, schema, schema_def.as_ref()),
+        let outcome = async {
+            let schema_def = Self::load_schema_metadata_on(&mut tx, schema.as_str()).await?;
+            let row: Option<SqliteRow> = sqlx::query(&sql)
+                .bind(id.as_str())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_query_error(e, "failed to get entity"))?;
+            match row {
+                None => Err(BackendError::EntityNotFound {
+                    schema: schema.to_string(),
+                    entity_id: id.to_string(),
+                }),
+                Some(row) => row_to_entity(&row, schema, schema_def.as_ref()),
+            }
         }
+        .await;
+        let _ = tx.commit().await;
+        outcome
     }
 
     async fn update(&self, entity: &Entity) -> Result<Entity, BackendError> {
-        let schema_def = self.load_schema_metadata(&entity.schema).await?;
-        let (sql, args) = Self::build_update(entity, schema_def.as_ref())?;
-
+        if entity.fields.is_empty() {
+            return Err(BackendError::ValidationFailed {
+                field: "fields".into(),
+                reason: "update must contain at least one writable field".into(),
+            });
+        }
         let mut tx = self.engine.begin_write().await?;
         let outcome = async {
+            let schema_def = Self::load_schema_metadata_on(&mut tx, entity.schema.as_str()).await?;
+            let (sql, args) = Self::build_update(entity, schema_def.as_ref())?;
             let row = match sqlx::query_with(&sql, args).fetch_optional(&mut *tx).await {
                 Ok(row) => row,
                 Err(e) => {
@@ -1050,17 +1161,6 @@ impl EntityStore for SqliteBackend {
         expected: &DynamicValue,
         value: &DynamicValue,
     ) -> Result<bool, BackendError> {
-        let definition = self.load_schema_metadata(schema).await?;
-        let field_type = definition
-            .as_ref()
-            .and_then(|s| s.field(field.as_str()))
-            .map(|f| &f.field_type);
-
-        let mut args = SqliteArguments::default();
-        bind_arg(&mut args, id.as_str().to_owned())?;
-        bind_dynamic_value(&mut args, expected, field_type)?;
-        bind_dynamic_value(&mut args, value, field_type)?;
-
         let table_q = quote_ident(schema.as_str());
         let col_q = quote_ident(field.as_str());
         // SQLite `IS` matches Postgres `IS NOT DISTINCT FROM` (NULL IS NULL is true).
@@ -1070,6 +1170,17 @@ impl EntityStore for SqliteBackend {
 
         let mut tx = self.engine.begin_write().await?;
         let outcome = async {
+            let definition = Self::load_schema_metadata_on(&mut tx, schema.as_str()).await?;
+            let field_type = definition
+                .as_ref()
+                .and_then(|s| s.field(field.as_str()))
+                .map(|f| &f.field_type);
+
+            let mut args = SqliteArguments::default();
+            bind_arg(&mut args, id.as_str().to_owned())?;
+            bind_dynamic_value(&mut args, expected, field_type)?;
+            bind_dynamic_value(&mut args, value, field_type)?;
+
             let row = match sqlx::query_with(&sql, args).fetch_optional(&mut *tx).await {
                 Ok(row) => row,
                 Err(error) => {
@@ -1133,9 +1244,7 @@ impl EntityStore for SqliteBackend {
         schema: &SchemaName,
         id: &EntityId,
     ) -> Result<VersionedEntity, ConditionalMutationError> {
-        self.check_revision_readiness(schema).await?;
-        let definition = self.load_schema_metadata(schema).await?;
-        self.read_versioned(schema, id, definition.as_ref()).await
+        self.read_versioned(schema, id).await
     }
 
     async fn update_if(
@@ -1143,11 +1252,11 @@ impl EntityStore for SqliteBackend {
         entity: &Entity,
         expected: &EntityRevision,
     ) -> Result<VersionedEntity, ConditionalMutationError> {
-        let definition = self.load_schema_metadata(&entity.schema).await?;
         let mut tx = self.engine.begin_write().await?;
         let outcome = async {
             Self::verify_expected_in_write_tx(&mut tx, &entity.schema, &entity.id, expected)
                 .await?;
+            let definition = Self::load_schema_metadata_on(&mut tx, entity.schema.as_str()).await?;
             // Equal-value / empty-field conditional patches must still advance revision.
             let fetched = if entity.fields.is_empty() {
                 let table_q = quote_ident(entity.schema.as_str());
@@ -1227,15 +1336,21 @@ impl EntityStore for SqliteBackend {
     }
 
     async fn query(&self, query: &Query) -> Result<QueryResult, BackendError> {
-        let schema_def = self.resolve_schema_for_query(&query.schema).await?;
-        let table = schema_def.name.as_str();
-        let compiled = query_to_sql(query, table, Some(&schema_def))?;
-        let args = bind_sql_values(&compiled.params)?;
-
-        // Run SELECT and optional COUNT(*) inside ONE pinned WAL read snapshot
-        // so page rows and total_count are mutually consistent.
+        if self.engine.is_absent_read_only() {
+            return Err(BackendError::QueryError {
+                message: format!("no schema found for id '{}'", query.schema.as_str()),
+            });
+        }
+        // Resolve schema metadata, SELECT rows, and optional COUNT(*) inside ONE
+        // pinned WAL read snapshot so metadata, rows, and total_count are
+        // mutually consistent even under concurrent out-of-process migrations.
         let mut tx = self.engine.begin_read().await?;
         let outcome = async {
+            let schema_def = self.resolve_schema_on(&mut tx, &query.schema).await?;
+            let table = schema_def.name.as_str();
+            let compiled = query_to_sql(query, table, Some(&schema_def))?;
+            let args = bind_sql_values(&compiled.params)?;
+
             let rows: Vec<SqliteRow> = sqlx::query_with(&compiled.sql, args)
                 .fetch_all(&mut *tx)
                 .await
@@ -1269,11 +1384,17 @@ impl EntityStore for SqliteBackend {
     }
 
     async fn count(&self, query: &Query) -> Result<usize, BackendError> {
-        let schema_def = self.resolve_schema_for_query(&query.schema).await?;
-        let table = schema_def.name.as_str();
-
+        if self.engine.is_absent_read_only() {
+            return Err(BackendError::QueryError {
+                message: format!("no schema found for id '{}'", query.schema.as_str()),
+            });
+        }
         let mut tx = self.engine.begin_read().await?;
-        let outcome = count_on(&mut tx, query, table, Some(&schema_def)).await;
+        let outcome = async {
+            let schema_def = self.resolve_schema_on(&mut tx, &query.schema).await?;
+            count_on(&mut tx, query, schema_def.name.as_str(), Some(&schema_def)).await
+        }
+        .await;
         let _ = tx.commit().await;
         outcome
     }
@@ -1285,13 +1406,18 @@ impl EntityStore for SqliteBackend {
         if query.ops.is_empty() {
             return Ok(Vec::new());
         }
-        let schema_def = self.resolve_schema_for_query(&query.schema).await?;
-        let table = schema_def.name.as_str();
-        let compiled = aggregate_to_sql(query, table, Some(&schema_def))?;
-        let args = bind_sql_values(&compiled.params)?;
-
+        if self.engine.is_absent_read_only() {
+            return Err(BackendError::QueryError {
+                message: format!("no schema found for id '{}'", query.schema.as_str()),
+            });
+        }
         let mut tx = self.engine.begin_read().await?;
         let outcome = async {
+            let schema_def = self.resolve_schema_on(&mut tx, &query.schema).await?;
+            let table = schema_def.name.as_str();
+            let compiled = aggregate_to_sql(query, table, Some(&schema_def))?;
+            let args = bind_sql_values(&compiled.params)?;
+
             let row: Option<SqliteRow> = sqlx::query_with(&compiled.sql, args)
                 .fetch_optional(&mut *tx)
                 .await
@@ -1375,7 +1501,7 @@ mod tests {
         let listed = backend.list_schema_metadata().await.unwrap();
         assert_eq!(listed[0].fields.len(), 1);
         let stale = backend.schema_cache.load_full();
-        let stale_gen = stale.as_ref().as_ref().unwrap().0;
+        let stale_gen = stale.as_ref().as_ref().unwrap().generation;
 
         let mut v2 = v1.clone();
         v2.fields.push(text_field("extra"));
@@ -1394,9 +1520,103 @@ mod tests {
         assert!(fresh[0].field("extra").is_some());
         let current = backend.schema_cache.load_full();
         assert_eq!(
-            current.as_ref().as_ref().unwrap().0,
+            current.as_ref().as_ref().unwrap().generation,
             backend.cache_gen.load(Ordering::Acquire)
         );
+    }
+
+    #[tokio::test]
+    async fn out_of_process_metadata_evolution_is_observed_immediately_by_existing_backend() {
+        use schema_forge_core::query::{FieldPath, Filter};
+
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("shared.db").display());
+        let instance_a = SqliteBackend::connect(&url).await.unwrap();
+        let instance_b = SqliteBackend::connect(&url).await.unwrap();
+
+        let item_v1 = schema("Item", vec![text_field("title")]);
+        install(&instance_a, &item_v1).await;
+
+        // Warm instance_a's cache on v1.
+        let initial = instance_a.list_schema_metadata().await.unwrap();
+        assert_eq!(initial.len(), 1);
+        assert_eq!(
+            instance_a
+                .query(&Query::new(item_v1.id.clone()))
+                .await
+                .unwrap()
+                .entities
+                .len(),
+            0
+        );
+
+        // Out-of-process instance_b evolves Item (preserving SchemaId) and adds Invoice.
+        let mut item_v2 = item_v1.clone();
+        item_v2.fields.push(FieldDefinition::new(
+            FieldName::new("active").unwrap(),
+            FieldType::Boolean,
+        ));
+        item_v2.fields.push(FieldDefinition::new(
+            FieldName::new("tags").unwrap(),
+            FieldType::Array(Box::new(FieldType::Text(TextConstraints::unconstrained()))),
+        ));
+        let diff = DiffEngine::diff(&item_v1, &item_v2);
+        instance_b
+            .apply_schema_change(&item_v2.name, &diff.steps, Some(&item_v2))
+            .await
+            .unwrap();
+        let invoice = schema("Invoice", vec![text_field("code")]);
+        install(&instance_b, &invoice).await;
+
+        instance_b
+            .create(&Entity::new(
+                item_v2.name.clone(),
+                BTreeMap::from([
+                    ("title".into(), DynamicValue::Text("Beta".into())),
+                    ("active".into(), DynamicValue::Boolean(true)),
+                    (
+                        "tags".into(),
+                        DynamicValue::Array(vec![
+                            DynamicValue::Text("rust".into()),
+                            DynamicValue::Text("sqlite".into()),
+                        ]),
+                    ),
+                ]),
+            ))
+            .await
+            .unwrap();
+
+        // instance_a must observe both Invoice and Item v2 immediately without manual invalidation.
+        let listed = instance_a.list_schema_metadata().await.unwrap();
+        let names: Vec<&str> = listed.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["Invoice", "Item"]);
+        let item_meta = listed.iter().find(|s| s.name.as_str() == "Item").unwrap();
+        assert!(item_meta.field("active").is_some());
+        assert!(item_meta.field("tags").is_some());
+
+        // Query on instance_a must compile Array contains via json_each and decode Boolean/Array properly.
+        let res = instance_a
+            .query(
+                &Query::new(item_v1.id.clone())
+                    .with_filter(Filter::contains(FieldPath::single("tags"), "sqlite")),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.entities.len(), 1);
+        assert_eq!(
+            res.entities[0].field("active"),
+            Some(&DynamicValue::Boolean(true))
+        );
+        assert_eq!(
+            res.entities[0].field("tags"),
+            Some(&DynamicValue::Array(vec![
+                DynamicValue::Text("rust".into()),
+                DynamicValue::Text("sqlite".into()),
+            ]))
+        );
+
+        instance_a.close().await;
+        instance_b.close().await;
     }
 
     #[tokio::test]

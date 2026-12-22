@@ -10,7 +10,7 @@ use schema_forge_backend::conditional::{
     ConditionalMutationError, EntityRevision, VersionedEntity,
 };
 use schema_forge_backend::{BackendError, Entity};
-use schema_forge_core::types::{EntityId, SchemaDefinition, SchemaName};
+use schema_forge_core::types::{EntityId, SchemaName};
 use sqlx::SqliteConnection;
 
 use crate::backend::SqliteBackend;
@@ -175,27 +175,6 @@ impl SqliteBackend {
         Ok(())
     }
 
-    /// Cheap readiness check before loading metadata. Never cached in memory so
-    /// preparation performed by a separate CLI process is observed immediately.
-    pub(crate) async fn check_revision_readiness(
-        &self,
-        schema: &SchemaName,
-    ) -> Result<(), ConditionalMutationError> {
-        if self.engine().is_absent_read_only() {
-            return Err(ConditionalMutationError::Unsupported);
-        }
-        let mut tx = self.engine().begin_read().await?;
-        let res = async {
-            if !table_exists(&mut tx, READY).await? {
-                return Err(ConditionalMutationError::Unsupported);
-            }
-            Self::require_revision_ready(&mut tx, schema).await
-        }
-        .await;
-        let _ = tx.commit().await;
-        res
-    }
-
     pub(crate) async fn require_revision_ready(
         conn: &mut SqliteConnection,
         schema: &SchemaName,
@@ -247,7 +226,6 @@ impl SqliteBackend {
         &self,
         schema: &SchemaName,
         id: &EntityId,
-        definition: Option<&SchemaDefinition>,
     ) -> Result<VersionedEntity, ConditionalMutationError> {
         if self.engine().is_absent_read_only() {
             return Err(ConditionalMutationError::Unsupported);
@@ -268,7 +246,8 @@ impl SqliteBackend {
                     schema: schema.to_string(),
                     entity_id: id.to_string(),
                 })?;
-            let entity = row_to_entity(&row, schema, definition)?;
+            let definition = Self::load_schema_metadata_on(&mut tx, schema.as_str()).await?;
+            let entity = row_to_entity(&row, schema, definition.as_ref())?;
             let revision = Self::read_revision(&mut tx, schema, id).await?;
             Ok(VersionedEntity { entity, revision })
         }

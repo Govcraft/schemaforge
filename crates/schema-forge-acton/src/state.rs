@@ -42,6 +42,18 @@ pub trait DynSchemaBackend: Send + Sync {
         })
     }
 
+    /// Atomically persist DDL, revision invalidation, and metadata in one
+    /// transaction while deferring cross-schema foreign-key finalization until
+    /// [`Self::finalize_schema_migrations`].
+    fn apply_schema_change_deferred<'a>(
+        &'a self,
+        name: &'a SchemaName,
+        steps: &'a [MigrationStep],
+        definition: Option<&'a SchemaDefinition>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), BackendError>> + Send + Sync + 'a>> {
+        self.apply_schema_change(name, steps, definition)
+    }
+
     /// Finish cross-schema constraints after explicit schema administration.
     fn finalize_schema_migrations(
         &self,
@@ -104,6 +116,17 @@ impl<T: SchemaBackend + 'static> DynSchemaBackend for T {
         Box::pin(SyncFuture::new(SchemaBackend::apply_schema_change(
             self, name, steps, definition,
         )))
+    }
+
+    fn apply_schema_change_deferred<'a>(
+        &'a self,
+        name: &'a SchemaName,
+        steps: &'a [MigrationStep],
+        definition: Option<&'a SchemaDefinition>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), BackendError>> + Send + Sync + 'a>> {
+        Box::pin(SyncFuture::new(
+            SchemaBackend::apply_schema_change_deferred(self, name, steps, definition),
+        ))
     }
 
     fn finalize_schema_migrations(

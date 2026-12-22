@@ -15,7 +15,6 @@ use schema_forge_acton::hooks::{
 use schema_forge_acton::{
     DynForgeBackend, ForgeActor, InitForge, InitForgeData, ReplyChannel, SchemaForgeExtension,
 };
-use schema_forge_core::migration::DiffEngine;
 use tokio::sync::oneshot;
 
 use crate::cli::{GlobalOpts, ServeArgs};
@@ -174,10 +173,29 @@ pub async fn run(
         message: format!("failed to build ForgeActor init data: {e}"),
     })?;
 
-    // 5. Apply parsed schemas (using the backend directly, before actor spawning)
+    // 5. Plan parsed schemas against stored metadata before preflight so every
+    //    existing schema keeps its stored SchemaId across restarts (preserving
+    //    create-intent-v1 receipts and EntityStore SchemaId lookups).
     let mut registry = init_data.registry;
-    let proposed_schemas =
-        super::schema_update::merge_schema_definitions(registry.values().cloned(), &schemas);
+    let mut planned_updates = Vec::with_capacity(schemas.len());
+    for schema in &schemas {
+        let existing = backend_arc
+            .load_schema_metadata(&schema.name)
+            .await
+            .map_err(CliError::Backend)?;
+        planned_updates.push(super::schema_update::SchemaUpdate::plan(
+            existing.as_ref(),
+            schema,
+        )?);
+    }
+    let planned_schemas: Vec<_> = planned_updates
+        .iter()
+        .map(|update| update.schema.clone())
+        .collect();
+    let proposed_schemas = super::schema_update::merge_schema_definitions(
+        registry.values().cloned(),
+        &planned_schemas,
+    );
     super::schema_update::validate_tenant_hierarchy(&proposed_schemas)?;
     let proposed_tenants = schema_forge_backend::tenant::TenantConfig::from_schemas(
         &proposed_schemas,
@@ -223,46 +241,39 @@ pub async fn run(
             )
         })
         .transpose()?;
-    if !schemas.is_empty() {
+    if !planned_updates.is_empty() {
         output.status("Applying schemas...");
-        let mut plans = Vec::new();
-        for schema in &schemas {
-            let existing = backend_arc
-                .load_schema_metadata(&schema.name)
-                .await
-                .map_err(CliError::Backend)?;
-
-            let plan = if let Some(old) = existing {
-                DiffEngine::plan_update(&old, schema).map_err(|error| CliError::Config {
-                    message: error.to_string(),
-                })?
-            } else {
-                DiffEngine::create_new(schema)
-            };
-
-            if plan.has_destructive_steps() && !args.allow_destructive_migrations {
-                return Err(CliError::Config { message: format!("schema '{}': destructive startup migration refused: {}. Declare field renames with @renamed_from(\"old_name\") or explicitly pass --allow-destructive-migrations", schema.name, plan.steps.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")) });
+        for update in &planned_updates {
+            if update.migration.has_destructive_steps() && !args.allow_destructive_migrations {
+                return Err(CliError::Config {
+                    message: format!(
+                        "schema '{}': destructive startup migration refused: {}. Declare field renames with @renamed_from(\"old_name\") or explicitly pass --allow-destructive-migrations",
+                        update.schema.name,
+                        update
+                            .migration
+                            .steps
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    ),
+                });
             }
-            plans.push(plan);
         }
-        for (schema, plan) in schemas.iter().zip(plans) {
-            if !plan.is_empty() {
+        for update in planned_updates {
+            if !update.is_empty() {
+                update.persist(backend_arc.as_ref()).await?;
+                output.status(&format!("  Applied {}", update.schema.name.as_str()));
+            } else {
+                // Re-store normalized metadata with the preserved SchemaId so
+                // startup repairs (legacy float column repair, widget-repair
+                // persistence) still run without rotating SchemaId.
                 backend_arc
-                    .apply_migration(&schema.name, &plan.steps)
+                    .store_schema_metadata(&update.schema)
                     .await
                     .map_err(CliError::Backend)?;
-                output.status(&format!("  Applied {}", schema.name.as_str()));
             }
-
-            // Always store metadata so the backend's SchemaId matches the
-            // runtime registry. Each parse generates a new SchemaId, and
-            // entity queries resolve table names via SchemaId lookup.
-            backend_arc
-                .store_schema_metadata(schema)
-                .await
-                .map_err(CliError::Backend)?;
-
-            registry.insert(schema.name.as_str().to_string(), schema.clone());
+            registry.insert(update.schema.name.as_str().to_string(), update.schema);
         }
     }
 

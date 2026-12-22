@@ -604,14 +604,13 @@ impl PgBackend {
         }
         Ok(args)
     }
-}
 
-impl SchemaBackend for PgBackend {
-    async fn apply_schema_change(
+    async fn apply_schema_change_inner(
         &self,
         name: &SchemaName,
         steps: &[MigrationStep],
         definition: Option<&SchemaDefinition>,
+        finalizing: bool,
     ) -> Result<(), BackendError> {
         let fail = |error: sqlx::Error| BackendError::MigrationFailed {
             step: "atomic schema change".into(),
@@ -671,10 +670,32 @@ impl SchemaBackend for PgBackend {
             .await
             .map_err(fail)?;
         }
-        Self::reconcile_constraints_on(&mut tx, &definitions, true).await?;
+        Self::reconcile_constraints_on(&mut tx, &definitions, finalizing).await?;
         tx.commit().await.map_err(fail)?;
         self.invalidate_schema_cache();
         Ok(())
+    }
+}
+
+impl SchemaBackend for PgBackend {
+    async fn apply_schema_change(
+        &self,
+        name: &SchemaName,
+        steps: &[MigrationStep],
+        definition: Option<&SchemaDefinition>,
+    ) -> Result<(), BackendError> {
+        self.apply_schema_change_inner(name, steps, definition, true)
+            .await
+    }
+
+    async fn apply_schema_change_deferred(
+        &self,
+        name: &SchemaName,
+        steps: &[MigrationStep],
+        definition: Option<&SchemaDefinition>,
+    ) -> Result<(), BackendError> {
+        self.apply_schema_change_inner(name, steps, definition, false)
+            .await
     }
 
     async fn finalize_schema_migrations(&self) -> Result<(), BackendError> {
