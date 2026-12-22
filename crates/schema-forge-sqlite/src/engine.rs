@@ -631,15 +631,52 @@ impl SqliteEngine {
         finish_write(tx, outcome).await
     }
 
-    /// Gracefully close underlying SQLite pools.
+    /// Drain a `sqlx` SQLite pool completely so zero connections or WAL locks
+    /// remain open when [`Self::close`] returns.
+    ///
+    /// Works around a race in `sqlx-core` 0.8's `PoolInner::close()`:
+    /// `for permits in 1..=max_connections` pops `idle_conns` *before*
+    /// awaiting the final semaphore permit, so a connection returned mid-close
+    /// (especially on a `max_connections == 1` writer pool right after
+    /// `commit().await`) can remain stranded in `idle_conns` (`pool.size() > 0`)
+    /// when the first `close().await` returns.
+    async fn close_pool_completely(pool: &SqlitePool) {
+        for attempt in 0..64u32 {
+            pool.close().await;
+            if pool.size() == 0 {
+                return;
+            }
+            if pool.num_idle() == 0 {
+                if attempt < 8 {
+                    tokio::task::yield_now().await;
+                } else {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        }
+        pool.close().await;
+    }
+
+    /// Gracefully close underlying SQLite pools and wait until every live
+    /// connection handle (and its WAL shared-memory lock) is released.
     pub async fn close(&self) {
         match &*self.mode {
-            EngineMode::File { writer, reader, .. } => {
-                reader.close().await;
-                writer.close().await;
+            EngineMode::File {
+                writer,
+                reader,
+                writer_state,
+            } => {
+                let _guard = writer_state.lock().await;
+                Self::close_pool_completely(reader).await;
+                Self::close_pool_completely(writer).await;
             }
-            EngineMode::Memory { pool, .. } => pool.close().await,
-            EngineMode::ReadOnlyFile { reader } => reader.close().await,
+            EngineMode::Memory { pool, writer_state } => {
+                let _guard = writer_state.lock().await;
+                Self::close_pool_completely(pool).await;
+            }
+            EngineMode::ReadOnlyFile { reader } => {
+                Self::close_pool_completely(reader).await;
+            }
             EngineMode::AbsentReadOnly => {}
         }
     }
@@ -895,5 +932,128 @@ mod tests {
             .unwrap();
         assert_eq!(fk_after_err, 1);
         wtx.commit().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn close_drains_all_pools_and_releases_wal_locks_deterministically() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("close_race.db");
+        let url = format!("sqlite://{}", db_path.display());
+
+        // Seed table once.
+        let seed = SqliteEngine::connect(&url).await.unwrap();
+        seed.execute_raw_write_sql(
+            "CREATE TABLE probe (id TEXT PRIMARY KEY NOT NULL, n INTEGER NOT NULL) STRICT;",
+        )
+        .await
+        .unwrap();
+        seed.close().await;
+
+        // Hammer connect -> write -> concurrent readers -> close -> immediate
+        // `PRAGMA journal_mode = DELETE` (while `engine` is STILL alive in scope!)
+        // across 40 rapid iterations to catch `sqlx-core` 0.8's `PoolInner::close`
+        // race leaving stranded connections in `idle_conns`.
+        for iter in 0..40usize {
+            let engine = SqliteEngine::connect(&url).await.unwrap();
+            let mut wtx = engine.begin_write().await.unwrap();
+            sqlx::query("INSERT INTO probe (id, n) VALUES (?1, ?2);")
+                .bind(format!("row-{iter}"))
+                .bind(iter as i64)
+                .execute(&mut *wtx)
+                .await
+                .unwrap();
+
+            // Half the iterations spawn concurrent readers first; the other half
+            // call `close()` on the very next poll after `wtx.commit()` (zero awaits
+            // in between) to hit the exact `PoolConnection::drop` -> `close()` race.
+            if iter.is_multiple_of(2) {
+                wtx.commit().await.unwrap();
+                let mut readers = Vec::new();
+                for _ in 0..4 {
+                    let eng = engine.clone();
+                    readers.push(tokio::spawn(async move {
+                        let mut rtx = eng.begin_read().await.unwrap();
+                        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM probe;")
+                            .fetch_one(&mut *rtx)
+                            .await
+                            .unwrap();
+                        assert!(count > 0);
+                        rtx.commit().await.unwrap();
+                    }));
+                }
+                for r in readers {
+                    r.await.unwrap();
+                }
+            } else {
+                // Zero awaits between writer commit and `engine.close()`.
+                wtx.commit().await.unwrap();
+            }
+
+            // Close WITHOUT dropping `engine` yet — every SQLite handle must be closed now.
+            engine.close().await;
+            if let EngineMode::File { writer, reader, .. } = &*engine.mode {
+                assert_eq!(
+                    writer.size(),
+                    0,
+                    "iter {iter}: writer pool still has {} open connection(s) after close()",
+                    writer.size()
+                );
+                assert_eq!(
+                    reader.size(),
+                    0,
+                    "iter {iter}: reader pool still has {} open connection(s) after close()",
+                    reader.size()
+                );
+            } else {
+                panic!("expected File engine mode");
+            }
+
+            // Immediately switching out of WAL mode fails with SQLITE_BUSY if ANY handle leaked.
+            let switch = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(
+                    SqliteConnectOptions::new()
+                        .filename(&db_path)
+                        .create_if_missing(false)
+                        .journal_mode(SqliteJournalMode::Delete),
+                )
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("iter {iter}: PRAGMA journal_mode=DELETE failed after close(): {e}")
+                });
+            let mode: String = sqlx::query_scalar("PRAGMA journal_mode;")
+                .fetch_one(&switch)
+                .await
+                .unwrap();
+            assert_eq!(mode.to_ascii_lowercase(), "delete");
+            while switch.size() > 0 {
+                switch.close().await;
+                if switch.size() > 0 && switch.num_idle() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            drop(engine);
+        }
+
+        // Also verify Memory and ReadOnlyFile pools drain completely on `close()`.
+        let mem = SqliteEngine::connect_in_memory().await.unwrap();
+        let wtx = mem.begin_write().await.unwrap();
+        wtx.commit().await.unwrap();
+        mem.close().await;
+        if let EngineMode::Memory { pool, .. } = &*mem.mode {
+            assert_eq!(pool.size(), 0);
+        } else {
+            panic!("expected Memory engine mode");
+        }
+
+        let ro = SqliteEngine::connect_read_only(&url).await.unwrap();
+        let rtx = ro.begin_read().await.unwrap();
+        rtx.commit().await.unwrap();
+        ro.close().await;
+        if let EngineMode::ReadOnlyFile { reader } = &*ro.mode {
+            assert_eq!(reader.size(), 0);
+        } else {
+            panic!("expected ReadOnlyFile engine mode");
+        }
     }
 }

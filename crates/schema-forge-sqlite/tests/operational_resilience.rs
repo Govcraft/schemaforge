@@ -81,6 +81,23 @@ fn set_file_readonly(path: &Path, readonly: bool) {
     }
 }
 
+async fn close_raw_pool(pool: &sqlx::SqlitePool) {
+    for attempt in 0..64u32 {
+        pool.close().await;
+        if pool.size() == 0 {
+            return;
+        }
+        if pool.num_idle() == 0 {
+            if attempt < 8 {
+                tokio::task::yield_now().await;
+            } else {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
+    pool.close().await;
+}
+
 async fn apply_schema_def(backend: &SqliteBackend, definition: &SchemaDefinition) {
     let existing = backend
         .load_schema_metadata(&definition.name)
@@ -879,7 +896,7 @@ async fn sustained_write_burst_wal_checkpoint_and_reopen_durability() {
                 .fetch_one(&ckpt_pool)
                 .await
                 .unwrap();
-        ckpt_pool.close().await;
+        close_raw_pool(&ckpt_pool).await;
         assert_eq!(busy, 0, "wal_checkpoint(TRUNCATE) must not be busy");
         assert_eq!(
             checkpointed, log_frames,
@@ -1111,6 +1128,7 @@ async fn hostile_filesystem_corrupt_header_readonly_file_and_external_lock_busy_
         // before freezing file permissions so SQLite needs no `-shm`/`-wal` sidecars
         // when opened read-only.
         writer.close().await;
+        drop(writer);
 
         let switch = SqlitePoolOptions::new()
             .max_connections(1)
@@ -1131,7 +1149,7 @@ async fn hostile_filesystem_corrupt_header_readonly_file_and_external_lock_busy_
             .execute(&switch)
             .await
             .unwrap();
-        switch.close().await;
+        close_raw_pool(&switch).await;
     }
 
     set_file_readonly(&ro_path, true);
@@ -1405,7 +1423,7 @@ async fn hostile_filesystem_corrupt_header_readonly_file_and_external_lock_busy_
     );
     assert_sqlite_healthy(&backend, "external lock stress").await;
 
-    ext_pool.close().await;
+    close_raw_pool(&ext_pool).await;
     backend.close().await;
 }
 
