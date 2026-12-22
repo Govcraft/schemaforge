@@ -356,6 +356,12 @@ fn conditional_error(error: ConditionalMutationError) -> ForgeError {
                 reason: "unique_violation",
                 message: "The change conflicts with an existing record.".into(),
             },
+            schema_forge_backend::BackendError::ForeignKeyViolation { .. } => {
+                ForgeError::Conflict {
+                    reason: "foreign_key_violation",
+                    message: "The change conflicts with a related record.".into(),
+                }
+            }
             _ => ForgeError::BackendUnavailable {
                 message: "The entity operation could not be completed.".into(),
             },
@@ -4882,6 +4888,26 @@ mod tests {
         ));
         assert!(!error.to_string().contains("PrivateSchema"));
         assert!(!error.to_string().contains("hidden_computed_key"));
+        assert_eq!(error.into_response().status(), StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn revision_fk_conflicts_preserve_status_without_constraint_details() {
+        let error = conditional_error(ConditionalMutationError::Backend(
+            schema_forge_backend::BackendError::ForeignKeyViolation {
+                schema: "PrivateChild".into(),
+                constraint: "fk_PrivateChild_parent".into(),
+            },
+        ));
+        assert!(matches!(
+            error,
+            ForgeError::Conflict {
+                reason: "foreign_key_violation",
+                ..
+            }
+        ));
+        assert!(!error.to_string().contains("PrivateChild"));
+        assert!(!error.to_string().contains("fk_PrivateChild_parent"));
         assert_eq!(error.into_response().status(), StatusCode::CONFLICT);
     }
 
