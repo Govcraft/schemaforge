@@ -213,3 +213,11 @@ required-features = ["sqlite"]
 [[test]]
 name = "sqlite_revocation"
 required-features = ["sqlite"]
+
+[[test]]
+name = "sqlite_full_stack"
+required-features = ["sqlite", "sse", "oauth"]
+
+[[test]]
+name = "sqlite_graphql"
+required-features = ["sqlite", "graphql"]

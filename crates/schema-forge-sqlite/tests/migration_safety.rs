@@ -1478,3 +1478,396 @@ async fn codex_review_edge_cases_collisions_enum_backfill_bytes_triggers_custom_
 
     backend.close().await;
 }
+
+/// Regression test for Bug #3: widening/tightening constraints on `Integer`,
+/// `Text`, and `Bytes` must preserve existing values (`ValueTransform::Identity`,
+/// NEVER wiping to `NULL`) while regenerating SQLite `CHECK` constraints so
+/// widened writes succeed and tightening fails atomically when existing rows
+/// violate the narrower bounds.
+#[tokio::test]
+async fn constraint_widening_and_tightening_preserve_values_and_enforce_new_bounds() {
+    use schema_forge_core::migration::{MigrationSafety, ValueTransform};
+    use schema_forge_core::types::{BytesConstraints, IntegerConstraints};
+
+    let (_dir, backend) = wal_backend("constraint_widening.db").await;
+
+    let v1 = SchemaDefinition::new(
+        SchemaId::new(),
+        SchemaName::new("BoundedRecord").unwrap(),
+        vec![
+            FieldDefinition::with_modifiers(
+                FieldName::new("score").unwrap(),
+                FieldType::Integer(IntegerConstraints::with_range(0, 100).unwrap()),
+                vec![FieldModifier::Required],
+            ),
+            FieldDefinition::with_modifiers(
+                FieldName::new("code").unwrap(),
+                FieldType::Text(TextConstraints::with_max_length(8)),
+                vec![FieldModifier::Required],
+            ),
+            FieldDefinition::new(
+                FieldName::new("payload").unwrap(),
+                FieldType::Bytes(BytesConstraints::with_max_size(8)),
+            ),
+        ],
+        vec![],
+    )
+    .unwrap();
+    backend
+        .apply_schema_change(&v1.name, &DiffEngine::create_new(&v1).steps, Some(&v1))
+        .await
+        .unwrap();
+
+    let row_a = backend
+        .create(&Entity::new(
+            v1.name.clone(),
+            BTreeMap::from([
+                ("score".into(), DynamicValue::Integer(42)),
+                ("code".into(), DynamicValue::Text("alpha".into())),
+                ("payload".into(), DynamicValue::Bytes(b"hello".to_vec())),
+            ]),
+        ))
+        .await
+        .unwrap();
+    let row_b = backend
+        .create(&Entity::new(
+            v1.name.clone(),
+            BTreeMap::from([
+                ("score".into(), DynamicValue::Integer(100)),
+                ("code".into(), DynamicValue::Text("12345678".into())),
+                ("payload".into(), DynamicValue::Bytes(b"12345678".to_vec())),
+            ]),
+        ))
+        .await
+        .unwrap();
+
+    // Out-of-range insert is rejected under v1 CHECK constraints.
+    assert!(backend
+        .create(&Entity::new(
+            v1.name.clone(),
+            BTreeMap::from([
+                ("score".into(), DynamicValue::Integer(150)),
+                ("code".into(), DynamicValue::Text("ok".into())),
+            ]),
+        ))
+        .await
+        .is_err());
+
+    // 1. Widen Integer(0..=100 -> 0..=1000), Text(max 8 -> 32), Bytes(max 8 -> 32).
+    let mut v2 = v1.clone();
+    v2.fields[0].field_type = FieldType::Integer(IntegerConstraints::with_range(0, 1000).unwrap());
+    v2.fields[1].field_type = FieldType::Text(TextConstraints::with_max_length(32));
+    v2.fields[2].field_type = FieldType::Bytes(BytesConstraints::with_max_size(32));
+
+    let widen_plan = DiffEngine::plan_update(&v1, &v2).unwrap();
+    assert!(
+        !widen_plan.has_destructive_steps(),
+        "constraint widening must never be destructive: {:?}",
+        widen_plan.steps
+    );
+    assert_eq!(widen_plan.steps.len(), 3);
+    for step in &widen_plan.steps {
+        assert_eq!(
+            step.safety(),
+            MigrationSafety::Safe,
+            "widening step should be Safe: {step:?}"
+        );
+        assert!(
+            matches!(
+                step,
+                MigrationStep::ChangeType {
+                    transform: ValueTransform::Identity,
+                    ..
+                }
+            ),
+            "widening step must use ValueTransform::Identity: {step:?}"
+        );
+    }
+
+    backend
+        .apply_schema_change(&v1.name, &widen_plan.steps, Some(&v2))
+        .await
+        .unwrap();
+
+    // Every existing value must survive intact (never cleared to NULL).
+    let got_a = backend.get(&v2.name, &row_a.id).await.unwrap();
+    assert_eq!(got_a.field("score"), Some(&DynamicValue::Integer(42)));
+    assert_eq!(
+        got_a.field("code"),
+        Some(&DynamicValue::Text("alpha".into()))
+    );
+    assert_eq!(
+        got_a.field("payload"),
+        Some(&DynamicValue::Bytes(b"hello".to_vec()))
+    );
+
+    let got_b = backend.get(&v2.name, &row_b.id).await.unwrap();
+    assert_eq!(got_b.field("score"), Some(&DynamicValue::Integer(100)));
+    assert_eq!(
+        got_b.field("code"),
+        Some(&DynamicValue::Text("12345678".into()))
+    );
+    assert_eq!(
+        got_b.field("payload"),
+        Some(&DynamicValue::Bytes(b"12345678".to_vec()))
+    );
+
+    // Wider bounds are now accepted, and values beyond the new bounds remain rejected.
+    let row_wide = backend
+        .create(&Entity::new(
+            v2.name.clone(),
+            BTreeMap::from([
+                ("score".into(), DynamicValue::Integer(750)),
+                (
+                    "code".into(),
+                    DynamicValue::Text("longer-code-value".into()),
+                ),
+                (
+                    "payload".into(),
+                    DynamicValue::Bytes(b"0123456789abcdef".to_vec()),
+                ),
+            ]),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(row_wide.field("score"), Some(&DynamicValue::Integer(750)));
+    assert!(backend
+        .create(&Entity::new(
+            v2.name.clone(),
+            BTreeMap::from([
+                ("score".into(), DynamicValue::Integer(1001)),
+                ("code".into(), DynamicValue::Text("ok".into())),
+            ]),
+        ))
+        .await
+        .is_err());
+
+    // 2. Tightening Integer(0..=1000 -> 0..=500) must be `RequiresConfirmation` (Identity),
+    //    reject and roll back atomically while `row_wide` (score=750) violates the new bound,
+    //    and succeed once `row_wide` is removed while preserving `row_a` and `row_b`.
+    let mut v3 = v2.clone();
+    v3.fields[0].field_type = FieldType::Integer(IntegerConstraints::with_range(0, 500).unwrap());
+    let tighten_plan = DiffEngine::plan_update(&v2, &v3).unwrap();
+    assert!(!tighten_plan.has_destructive_steps());
+    assert_eq!(tighten_plan.steps.len(), 1);
+    assert_eq!(
+        tighten_plan.steps[0].safety(),
+        MigrationSafety::RequiresConfirmation
+    );
+    assert!(matches!(
+        tighten_plan.steps[0],
+        MigrationStep::ChangeType {
+            transform: ValueTransform::Identity,
+            ..
+        }
+    ));
+
+    assert!(
+        backend
+            .apply_schema_change(&v2.name, &tighten_plan.steps, Some(&v3))
+            .await
+            .is_err(),
+        "tightening score max to 500 must fail while row with score=750 exists"
+    );
+    // Atomic rollback preserved v2 metadata and all rows.
+    assert_eq!(
+        backend.load_schema_metadata(&v2.name).await.unwrap(),
+        Some(v2.clone())
+    );
+    assert_eq!(
+        backend
+            .get(&v2.name, &row_wide.id)
+            .await
+            .unwrap()
+            .field("score"),
+        Some(&DynamicValue::Integer(750))
+    );
+
+    backend.delete(&v2.name, &row_wide.id).await.unwrap();
+    backend
+        .apply_schema_change(&v2.name, &tighten_plan.steps, Some(&v3))
+        .await
+        .unwrap();
+    assert_eq!(
+        backend
+            .get(&v3.name, &row_a.id)
+            .await
+            .unwrap()
+            .field("score"),
+        Some(&DynamicValue::Integer(42))
+    );
+    assert_eq!(
+        backend
+            .get(&v3.name, &row_b.id)
+            .await
+            .unwrap()
+            .field("score"),
+        Some(&DynamicValue::Integer(100))
+    );
+    assert!(backend
+        .create(&Entity::new(
+            v3.name.clone(),
+            BTreeMap::from([
+                ("score".into(), DynamicValue::Integer(501)),
+                ("code".into(), DynamicValue::Text("ok".into())),
+            ]),
+        ))
+        .await
+        .is_err());
+
+    backend.close().await;
+}
+
+/// Regression test for Bug #4: `apply_schema_change_deferred` commits DDL and
+/// metadata in ONE atomic transaction while deferring cross-schema FK
+/// finalization until `finalize_schema_migrations`, supporting forward/cyclic
+/// schema batches and rolling back both DDL and metadata together on failure.
+#[tokio::test]
+async fn apply_schema_change_deferred_handles_cyclic_fks_and_rolls_back_atomically() {
+    let (_dir, backend) = wal_backend("deferred_atomic_batch.db").await;
+
+    let parent = definition("CycleParent", Some(("child", "CycleChild")));
+    let child = definition("CycleChild", Some(("parent", "CycleParent")));
+
+    // Eager `apply_schema_change` rejects forward FK when target does not exist yet
+    // and leaves neither table nor metadata behind.
+    assert!(backend
+        .apply_schema_change(
+            &parent.name,
+            &DiffEngine::create_new(&parent).steps,
+            Some(&parent),
+        )
+        .await
+        .is_err());
+    assert!(backend
+        .load_schema_metadata(&parent.name)
+        .await
+        .unwrap()
+        .is_none());
+
+    // Deferred atomic batch succeeds for both cyclic schemas, then finalization
+    // installs both FKs.
+    backend
+        .apply_schema_change_deferred(
+            &parent.name,
+            &DiffEngine::create_new(&parent).steps,
+            Some(&parent),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        backend.load_schema_metadata(&parent.name).await.unwrap(),
+        Some(parent.clone())
+    );
+
+    backend
+        .apply_schema_change_deferred(
+            &child.name,
+            &DiffEngine::create_new(&child).steps,
+            Some(&child),
+        )
+        .await
+        .unwrap();
+    backend.finalize_schema_migrations().await.unwrap();
+
+    for table in ["CycleParent", "CycleChild"] {
+        assert_eq!(
+            scalar_i64(
+                &backend,
+                &format!("SELECT COUNT(*) FROM pragma_foreign_key_list('{table}');"),
+                &[],
+            )
+            .await,
+            1,
+            "expected finalized FK on {table}"
+        );
+    }
+
+    // Seed two rows with identical `label` so adding Unique during a coalesced
+    // rename + unique deferred change fails inside the same transaction.
+    let p1 = backend
+        .create(&Entity::new(
+            parent.name.clone(),
+            BTreeMap::from([("label".into(), DynamicValue::Text("dup".into()))]),
+        ))
+        .await
+        .unwrap();
+    backend
+        .create(&Entity::new(
+            parent.name.clone(),
+            BTreeMap::from([("label".into(), DynamicValue::Text("dup".into()))]),
+        ))
+        .await
+        .unwrap();
+    let c1 = backend
+        .create(&Entity::new(
+            child.name.clone(),
+            BTreeMap::from([
+                ("label".into(), DynamicValue::Text("child-row".into())),
+                ("parent".into(), DynamicValue::Ref(p1.id.clone())),
+            ]),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        backend.delete(&parent.name, &p1.id).await,
+        Err(BackendError::ForeignKeyViolation { ref constraint, .. })
+            if constraint == "fk_CycleChild_parent"
+    ));
+
+    // Failing `apply_schema_change_deferred` (rename `label` -> `title` + Unique over
+    // duplicate rows) must roll back BOTH the rename DDL and the metadata update.
+    let mut bad_parent = parent.clone();
+    bad_parent.fields[0].name = FieldName::new("title").unwrap();
+    bad_parent.fields[0]
+        .annotations
+        .push(FieldAnnotation::RenamedFrom {
+            name: FieldName::new("label").unwrap(),
+        });
+    bad_parent.fields[0].modifiers.push(FieldModifier::Unique);
+
+    assert!(
+        backend
+            .apply_schema_change_deferred(
+                &parent.name,
+                &DiffEngine::diff(&parent, &bad_parent).steps,
+                Some(&bad_parent),
+            )
+            .await
+            .is_err(),
+        "deferred rename + unique over duplicate values must fail"
+    );
+    // Physical column is still `label` (NOT `title`) and metadata is untouched!
+    assert_eq!(
+        scalar_i64(
+            &backend,
+            "SELECT COUNT(*) FROM pragma_table_info('CycleParent') WHERE name = 'label';",
+            &[],
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        scalar_i64(
+            &backend,
+            "SELECT COUNT(*) FROM pragma_table_info('CycleParent') WHERE name = 'title';",
+            &[],
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        backend.load_schema_metadata(&parent.name).await.unwrap(),
+        Some(parent.clone())
+    );
+    assert_eq!(
+        backend
+            .get(&child.name, &c1.id)
+            .await
+            .unwrap()
+            .field("label"),
+        Some(&DynamicValue::Text("child-row".into()))
+    );
+
+    backend.close().await;
+}

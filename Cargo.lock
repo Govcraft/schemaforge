@@ -6979,6 +6979,7 @@ version = "0.18.1"
 dependencies = [
  "arc-swap",
  "chrono",
+ "proptest",
  "schema-forge-backend",
  "schema-forge-core",
  "serde_json",

@@ -7,6 +7,10 @@ edition = "2021"
 name = "schemaforge"
 path = "src/main.rs"
 
+[[test]]
+name = "sqlite_e2e"
+required-features = ["sqlite", "oauth", "sse"]
+
 [dependencies]
 schema-forge-core = { path = "../schema-forge-core" }
 schema-forge-dsl = { path = "../schema-forge-dsl" }
