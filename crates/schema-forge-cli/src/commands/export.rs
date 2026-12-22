@@ -27,7 +27,6 @@ async fn run_openapi(
 
     for schema in &schemas {
         let name = schema.name.as_str();
-        let lower = name.to_ascii_lowercase();
 
         // Build schema component
         let mut properties = serde_json::Map::new();
@@ -45,6 +44,7 @@ async fn run_openapi(
             }
         }
 
+        let patch_properties = properties.clone();
         let mut component = serde_json::json!({
             "type": "object",
             "properties": properties,
@@ -54,9 +54,9 @@ async fn run_openapi(
         }
         components_schemas.insert(name.to_string(), component);
 
-        // Build path entries
-        let collection_path = format!("{}/schemas/{lower}/entities", args.base_path);
-        let item_path = format!("{}/schemas/{lower}/entities/{{id}}", args.base_path);
+        // Build path entries matching the exact-case runtime router (`ForgeActor::GetSchema`).
+        let collection_path = format!("{}/schemas/{name}/entities", args.base_path);
+        let item_path = format!("{}/schemas/{name}/entities/{{id}}", args.base_path);
 
         paths.insert(
             collection_path,
@@ -85,6 +85,15 @@ async fn run_openapi(
         paths.insert(
             item_path,
             serde_json::json!({
+                "parameters": [
+                    {
+                        "name": "id",
+                        "in": "path",
+                        "required": true,
+                        "description": format!("{name} entity identifier"),
+                        "schema": {"type": "string"}
+                    }
+                ],
                 "get": {
                     "summary": format!("Get a {name} entity by ID"),
                     "parameters": entity_read_parameters(),
@@ -100,6 +109,31 @@ async fn run_openapi(
                     "responses": {
                         "200": {
                             "description": format!("Updated {name} entity"),
+                        }
+                    }
+                },
+                "patch": {
+                    "summary": format!("Partially update a {name} entity"),
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["fields"],
+                                    "properties": {
+                                        "fields": {
+                                            "type": "object",
+                                            "properties": patch_properties,
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": format!("Patched {name} entity"),
                         }
                     }
                 },
