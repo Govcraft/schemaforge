@@ -15,7 +15,6 @@ use schema_forge_acton::hooks::{
 use schema_forge_acton::{
     DynForgeBackend, ForgeActor, InitForge, InitForgeData, ReplyChannel, SchemaForgeExtension,
 };
-use schema_forge_core::migration::DiffEngine;
 use tokio::sync::oneshot;
 
 use crate::cli::{GlobalOpts, ServeArgs};
@@ -53,6 +52,12 @@ pub async fn run(
     //    `load_svc_config` already propagates Figment errors verbatim.
     let mut svc_config = load_svc_config(global)?;
     let db_params = resolve_db_params(&svc_config)?;
+    // acton-service has no built-in SQLite pool; clear `[database]` after
+    // resolving SQLite parameters so ServiceBuilder never attempts to connect
+    // a PostgreSQL/MSSQL pool against a SQLite URL.
+    if matches!(db_params, DbParams::Sqlite(_)) {
+        svc_config.database = None;
+    }
     let storage_config = svc_config.custom.schema_forge.storage.clone();
 
     // 2. Parse schemas from the schema directory
@@ -168,10 +173,29 @@ pub async fn run(
         message: format!("failed to build ForgeActor init data: {e}"),
     })?;
 
-    // 5. Apply parsed schemas (using the backend directly, before actor spawning)
+    // 5. Plan parsed schemas against stored metadata before preflight so every
+    //    existing schema keeps its stored SchemaId across restarts (preserving
+    //    create-intent-v1 receipts and EntityStore SchemaId lookups).
     let mut registry = init_data.registry;
-    let proposed_schemas =
-        super::schema_update::merge_schema_definitions(registry.values().cloned(), &schemas);
+    let mut planned_updates = Vec::with_capacity(schemas.len());
+    for schema in &schemas {
+        let existing = backend_arc
+            .load_schema_metadata(&schema.name)
+            .await
+            .map_err(CliError::Backend)?;
+        planned_updates.push(super::schema_update::SchemaUpdate::plan(
+            existing.as_ref(),
+            schema,
+        )?);
+    }
+    let planned_schemas: Vec<_> = planned_updates
+        .iter()
+        .map(|update| update.schema.clone())
+        .collect();
+    let proposed_schemas = super::schema_update::merge_schema_definitions(
+        registry.values().cloned(),
+        &planned_schemas,
+    );
     super::schema_update::validate_tenant_hierarchy(&proposed_schemas)?;
     let proposed_tenants = schema_forge_backend::tenant::TenantConfig::from_schemas(
         &proposed_schemas,
@@ -217,46 +241,39 @@ pub async fn run(
             )
         })
         .transpose()?;
-    if !schemas.is_empty() {
+    if !planned_updates.is_empty() {
         output.status("Applying schemas...");
-        let mut plans = Vec::new();
-        for schema in &schemas {
-            let existing = backend_arc
-                .load_schema_metadata(&schema.name)
-                .await
-                .map_err(CliError::Backend)?;
-
-            let plan = if let Some(old) = existing {
-                DiffEngine::plan_update(&old, schema).map_err(|error| CliError::Config {
-                    message: error.to_string(),
-                })?
-            } else {
-                DiffEngine::create_new(schema)
-            };
-
-            if plan.has_destructive_steps() && !args.allow_destructive_migrations {
-                return Err(CliError::Config { message: format!("schema '{}': destructive startup migration refused: {}. Declare field renames with @renamed_from(\"old_name\") or explicitly pass --allow-destructive-migrations", schema.name, plan.steps.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")) });
+        for update in &planned_updates {
+            if update.migration.has_destructive_steps() && !args.allow_destructive_migrations {
+                return Err(CliError::Config {
+                    message: format!(
+                        "schema '{}': destructive startup migration refused: {}. Declare field renames with @renamed_from(\"old_name\") or explicitly pass --allow-destructive-migrations",
+                        update.schema.name,
+                        update
+                            .migration
+                            .steps
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    ),
+                });
             }
-            plans.push(plan);
         }
-        for (schema, plan) in schemas.iter().zip(plans) {
-            if !plan.is_empty() {
+        for update in planned_updates {
+            if !update.is_empty() {
+                update.persist(backend_arc.as_ref()).await?;
+                output.status(&format!("  Applied {}", update.schema.name.as_str()));
+            } else {
+                // Re-store normalized metadata with the preserved SchemaId so
+                // startup repairs (legacy float column repair, widget-repair
+                // persistence) still run without rotating SchemaId.
                 backend_arc
-                    .apply_migration(&schema.name, &plan.steps)
+                    .store_schema_metadata(&update.schema)
                     .await
                     .map_err(CliError::Backend)?;
-                output.status(&format!("  Applied {}", schema.name.as_str()));
             }
-
-            // Always store metadata so the backend's SchemaId matches the
-            // runtime registry. Each parse generates a new SchemaId, and
-            // entity queries resolve table names via SchemaId lookup.
-            backend_arc
-                .store_schema_metadata(schema)
-                .await
-                .map_err(CliError::Backend)?;
-
-            registry.insert(schema.name.as_str().to_string(), schema.clone());
+            registry.insert(update.schema.name.as_str().to_string(), update.schema);
         }
     }
 
@@ -636,6 +653,15 @@ pub async fn run(
         .with_actor::<schema_forge_acton::ExportRateLimiter>()
         .with_actor::<schema_forge_acton::InvitationCleanupActor>()
         .with_routes(routes);
+    #[cfg(feature = "sqlite")]
+    let builder = if let Some(engine) = connected.sqlite_engine {
+        builder.with_readiness_check("sqlite", move || {
+            let engine = engine.clone();
+            async move { check_sqlite_readiness(&engine).await }
+        })
+    } else {
+        builder
+    };
     let service = if use_revocation {
         builder.with_token_revocation(token_revocation).build()
     } else {
@@ -818,6 +844,13 @@ fn resolve_revocation_namespace<'a>(
     let Some(config) = config else {
         return Ok("schemaforge");
     };
+    if matches!(database, DbParams::Sqlite(_)) {
+        return Err(CliError::Config {
+            message: "[revocation] is not supported with SQLite under acton-service 0.47; \
+                      omit [revocation] to use built-in SQLite revocation in the 'schemaforge' namespace"
+                .into(),
+        });
+    }
     if !matches!(
         (config.backend, database),
         (RevocationBackend::Surrealdb, DbParams::Surrealdb(_))
@@ -829,6 +862,32 @@ fn resolve_revocation_namespace<'a>(
         });
     }
     Ok(&config.namespace)
+}
+
+#[cfg(feature = "sqlite")]
+async fn check_sqlite_readiness(
+    engine: &schema_forge_sqlite::SqliteEngine,
+) -> acton_service::checks::CheckOutcome {
+    match engine.begin_read().await {
+        Ok(mut tx) => match schema_forge_sqlite::sqlx::query_scalar::<_, i64>("SELECT 1")
+            .fetch_one(&mut *tx)
+            .await
+        {
+            Ok(1) => {
+                let _ = tx.commit().await;
+                acton_service::checks::CheckOutcome::Ready
+            }
+            Ok(_) => acton_service::checks::CheckOutcome::Unready(
+                "SQLite readiness query returned unexpected result".into(),
+            ),
+            Err(_) => {
+                acton_service::checks::CheckOutcome::Unready("SQLite readiness query failed".into())
+            }
+        },
+        Err(_) => {
+            acton_service::checks::CheckOutcome::Unready("SQLite database is unavailable".into())
+        }
+    }
 }
 
 /// Connected backend: the type-erased schema/entity backend plus the
@@ -844,6 +903,8 @@ struct ConnectedBackend {
     backend: Arc<dyn DynForgeBackend>,
     entity_store: Arc<dyn schema_forge_backend::DynEntityStore>,
     token_revocation: Arc<dyn acton_service::middleware::TokenRevocation>,
+    #[cfg(feature = "sqlite")]
+    sqlite_engine: Option<schema_forge_sqlite::SqliteEngine>,
 }
 
 /// Attempt a single connection to the configured backend.
@@ -851,14 +912,18 @@ async fn connect_once(
     db_params: &DbParams,
     revocation_namespace: &str,
 ) -> Result<ConnectedBackend, CliError> {
-    #[cfg(any(feature = "surrealdb", feature = "postgres", feature = "mssql"))]
+    let _ = revocation_namespace;
+    #[cfg(any(
+        feature = "surrealdb",
+        feature = "postgres",
+        feature = "mssql",
+        feature = "sqlite"
+    ))]
     let namespace =
         acton_service::middleware::revocation::RevocationNamespace::new(revocation_namespace)
             .map_err(|error| CliError::Server {
                 message: error.to_string(),
             })?;
-    #[cfg(not(any(feature = "surrealdb", feature = "postgres", feature = "mssql")))]
-    let _ = revocation_namespace;
     match db_params {
         #[cfg(feature = "surrealdb")]
         DbParams::Surrealdb(p) => {
@@ -883,6 +948,8 @@ async fn connect_once(
                 backend: backend.clone(),
                 entity_store: backend,
                 token_revocation,
+                #[cfg(feature = "sqlite")]
+                sqlite_engine: None,
             })
         }
         #[cfg(feature = "postgres")]
@@ -903,6 +970,29 @@ async fn connect_once(
                 backend: backend.clone(),
                 entity_store: backend,
                 token_revocation,
+                #[cfg(feature = "sqlite")]
+                sqlite_engine: None,
+            })
+        }
+        #[cfg(feature = "sqlite")]
+        DbParams::Sqlite(p) => {
+            let backend = schema_forge_sqlite::SqliteBackend::connect(&p.url)
+                .await
+                .map_err(|e| CliError::Server {
+                    message: format!("SQLite connection failed: {e}"),
+                })?;
+            let backend = Arc::new(backend);
+            let sqlite_engine = backend.engine().clone();
+            let token_revocation =
+                Arc::new(schema_forge_acton::revocation::SqliteTokenRevocation::new(
+                    sqlite_engine.clone(),
+                    namespace,
+                ));
+            Ok(ConnectedBackend {
+                backend: backend.clone(),
+                entity_store: backend,
+                token_revocation,
+                sqlite_engine: Some(sqlite_engine),
             })
         }
         #[cfg(feature = "mssql")]
@@ -923,11 +1013,16 @@ async fn connect_once(
                 backend: backend.clone(),
                 entity_store: backend,
                 token_revocation,
+                #[cfg(feature = "sqlite")]
+                sqlite_engine: None,
             })
         }
         #[allow(unreachable_patterns)]
         other => Err(CliError::Config {
-            message: format!("backend '{}' is not enabled in this build", other.url()),
+            message: format!(
+                "backend '{}' is not enabled in this build",
+                other.redacted_url()
+            ),
         }),
     }
 }
@@ -1248,6 +1343,8 @@ fn build_meta_info(db_params: &DbParams) -> Arc<schema_forge_acton::MetaInfo> {
         DbParams::Surrealdb(_) => ("surrealdb", "SurrealDB 3.3+"),
         #[cfg(feature = "postgres")]
         DbParams::Postgres(_) => ("postgres", "PostgreSQL"),
+        #[cfg(feature = "sqlite")]
+        DbParams::Sqlite(_) => ("sqlite", "SQLite"),
         #[cfg(feature = "mssql")]
         DbParams::Mssql(_) => ("mssql", "Microsoft SQL Server"),
         #[allow(unreachable_patterns)]
@@ -1297,6 +1394,44 @@ mod resolve_tests {
             ..config
         };
         assert!(super::resolve_revocation_namespace(Some(&mismatch), &database).is_err());
+
+        let sqlite = crate::config::DbParams::Sqlite(crate::config::SqliteParams {
+            url: "sqlite::memory:".into(),
+        });
+        assert_eq!(
+            super::resolve_revocation_namespace(None, &sqlite).unwrap(),
+            "schemaforge"
+        );
+        let err = super::resolve_revocation_namespace(Some(&mismatch), &sqlite).unwrap_err();
+        assert!(err.to_string().contains("omit [revocation]"));
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn sqlite_readiness_probe_reports_ready_then_unready_after_close() {
+        let engine = schema_forge_sqlite::SqliteEngine::connect_in_memory()
+            .await
+            .unwrap();
+        assert_eq!(
+            super::check_sqlite_readiness(&engine).await,
+            acton_service::checks::CheckOutcome::Ready
+        );
+        engine.close().await;
+        assert!(matches!(
+            super::check_sqlite_readiness(&engine).await,
+            acton_service::checks::CheckOutcome::Unready(_)
+        ));
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn sqlite_meta_info_reports_sqlite_backend() {
+        let params = crate::config::DbParams::Sqlite(crate::config::SqliteParams {
+            url: "sqlite::memory:".to_owned(),
+        });
+        let info = super::build_meta_info(&params);
+        assert_eq!(info.backend, "sqlite");
+        assert_eq!(info.backend_label, "SQLite");
     }
 
     #[test]

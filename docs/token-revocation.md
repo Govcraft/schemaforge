@@ -1,8 +1,10 @@
 # Revoke bearer tokens
 
 `schemaforge serve` stores token revocation in its entity database. It uses the
-existing SurrealDB, PostgreSQL, or SQL Server connection and initializes the
-revocation table before accepting requests. No separate cache server is required.
+existing SurrealDB, PostgreSQL, SQLite, or SQL Server connection and initializes
+the revocation table before accepting requests (on SQLite, a `STRICT`
+`token_revocations` table sharing the entity backend's serialized write engine).
+No separate cache server is required.
 
 A platform administrator can revoke an exact subject's older tokens:
 
@@ -38,15 +40,19 @@ returns 422, insufficient privileges return 403, and unavailable revocation
 storage returns 502. Successful changes emit `forge.token.subject_revoked` audit
 events with the actor, subject, and effective cutoff.
 
-The default revocation namespace is `schemaforge`. An optional acton-service
-section can select a deployment-specific namespace. Its backend must match the
-entity database:
+The default revocation namespace is `schemaforge`. On SurrealDB, PostgreSQL, and
+SQL Server, an optional acton-service section can select a deployment-specific
+namespace whose backend matches the entity database:
 
 ```toml
 [revocation]
 backend = "surrealdb" # or "postgres" or "mssql"
 namespace = "my-deployment"
 ```
+
+On SQLite, omit `[revocation]` to use the default `schemaforge` namespace
+(`acton-service` 0.47.0 does not yet define a `sqlite` variant for explicit
+`[revocation]` config overrides).
 
 Use the same namespace on every instance of a deployment. Changing it selects
 an independent set of cutoffs.

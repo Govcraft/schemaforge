@@ -20,10 +20,40 @@ fn export_reuses_login_response_and_only_lists_compiled_oauth_routes() {
         .success();
     let document: serde_json::Value =
         serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
+    // Exported entity paths must match the exact-case runtime router, declare `{id}`, and include PATCH.
+    assert!(document["paths"]
+        .get("/api/v1/forge/schemas/note/entities")
+        .is_none());
+    assert!(document["paths"]
+        .get("/api/v1/forge/schemas/note/entities/{id}")
+        .is_none());
+    let item_path = &document["paths"]["/api/v1/forge/schemas/Note/entities/{id}"];
+    let item_params = item_path["parameters"].as_array().unwrap();
+    let id_param = item_params
+        .iter()
+        .find(|parameter| parameter["name"] == "id")
+        .expect("item path must declare {id} path parameter");
+    assert_eq!(id_param["in"], "path");
+    assert_eq!(id_param["required"], true);
+    assert_eq!(id_param["schema"]["type"], "string");
+    assert!(item_path["patch"]["responses"]["200"].is_object());
+    let patch_body = &item_path["patch"]["requestBody"];
+    assert_eq!(patch_body["required"], true);
+    let patch_schema = &patch_body["content"]["application/json"]["schema"];
+    assert_eq!(patch_schema["required"], serde_json::json!(["fields"]));
+    assert_eq!(patch_schema["properties"]["fields"]["type"], "object");
+    assert_eq!(
+        patch_schema["properties"]["fields"]["properties"]["title"]["type"],
+        "string"
+    );
+    assert!(patch_schema["properties"]["fields"]
+        .get("required")
+        .is_none());
+
     // Both GET routes expose the same validated projection options.
     for path in [
-        "/api/v1/forge/schemas/note/entities",
-        "/api/v1/forge/schemas/note/entities/{id}",
+        "/api/v1/forge/schemas/Note/entities",
+        "/api/v1/forge/schemas/Note/entities/{id}",
     ] {
         let read = &document["paths"][path]["get"];
         let parameters = read["parameters"].as_array().unwrap();

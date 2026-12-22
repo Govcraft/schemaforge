@@ -49,6 +49,17 @@ pub(super) fn error(error: CreateIntentError) -> ForgeError {
                 message: "A record with these unique values already exists.".into(),
             };
         }
+        CreateIntentError::Backend(schema_forge_backend::BackendError::ForeignKeyViolation {
+            ..
+        }) => {
+            return ForgeError::Conflict {
+                reason: "foreign_key_violation",
+                message: "The record conflicts with a related record.".into(),
+            };
+        }
+        CreateIntentError::Backend(
+            err @ schema_forge_backend::BackendError::ValidationFailed { .. },
+        ) => return ForgeError::from(err),
         CreateIntentError::Backend(_) => return ForgeError::BackendUnavailable {
             message:
                 "Create outcome could not be determined. Reconcile the same intent before retrying."
@@ -510,5 +521,36 @@ mod tests {
             }
         ));
         assert!(!mapped.to_string().contains("hidden_name_key"));
+    }
+
+    #[test]
+    fn fk_conflicts_and_validation_failures_preserve_client_status() {
+        let fk = error(CreateIntentError::Backend(
+            schema_forge_backend::BackendError::ForeignKeyViolation {
+                schema: "PrivateChild".into(),
+                constraint: "fk_PrivateChild_parent".into(),
+            },
+        ));
+        assert!(matches!(
+            fk,
+            ForgeError::Conflict {
+                reason: "foreign_key_violation",
+                ..
+            }
+        ));
+        assert!(!fk.to_string().contains("PrivateChild"));
+        assert_eq!(fk.into_response().status(), StatusCode::CONFLICT);
+
+        let validation = error(CreateIntentError::Backend(
+            schema_forge_backend::BackendError::ValidationFailed {
+                field: "quota".into(),
+                reason: "storage full".into(),
+            },
+        ));
+        assert!(matches!(validation, ForgeError::ValidationFailed { .. }));
+        assert_eq!(
+            validation.into_response().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
     }
 }

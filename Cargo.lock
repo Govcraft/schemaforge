@@ -4382,6 +4382,7 @@ version = "0.30.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2e99fb7a497b1e3339bc746195567ed8d3e24945ecd636e3619d20b9de9e9149"
 dependencies = [
+ "cc",
  "pkg-config",
  "vcpkg",
 ]
@@ -6779,6 +6780,7 @@ dependencies = [
  "schema-forge-dsl",
  "schema-forge-postgres",
  "schema-forge-signing",
+ "schema-forge-sqlite",
  "schema-forge-surrealdb",
  "serde",
  "serde_json",
@@ -6858,6 +6860,7 @@ dependencies = [
  "schema-forge-mssql",
  "schema-forge-postgres",
  "schema-forge-signing",
+ "schema-forge-sqlite",
  "schema-forge-surrealdb",
  "serde",
  "serde_json",
@@ -6968,6 +6971,22 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "toml 1.1.6+spec-1.1.0",
+]
+
+[[package]]
+name = "schema-forge-sqlite"
+version = "0.18.1"
+dependencies = [
+ "arc-swap",
+ "chrono",
+ "proptest",
+ "schema-forge-backend",
+ "schema-forge-core",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

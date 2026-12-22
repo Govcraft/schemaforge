@@ -721,7 +721,7 @@ pub struct ApplyArgs {
     #[arg(long = "with-policies")]
     pub with_policies: bool,
 
-    /// Backfill and enable atomic record revisions (PostgreSQL only; locks each table)
+    /// Backfill and enable atomic record revisions (PostgreSQL and SQLite; locks each table)
     #[arg(long)]
     pub prepare_record_revisions: bool,
 }

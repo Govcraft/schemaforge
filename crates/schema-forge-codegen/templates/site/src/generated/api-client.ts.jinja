@@ -302,7 +302,7 @@ export function isSystemSchema(schema: SchemaResponse): boolean {
  *  so the login screen can render real backend / auth / build values
  *  without first having a token. */
 export type MetaResponse = {
-  /** Stable lowercase backend kind (`"surrealdb"`, `"postgres"`, `"turso"`). */
+  /** Stable lowercase backend kind (`"surrealdb"`, `"postgres"`, `"sqlite"`, `"mssql"`). */
   backend: string
   /** Human-readable backend label (`"SurrealDB 3.3+"`). */
   backend_label: string

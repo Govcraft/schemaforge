@@ -18,6 +18,10 @@ GRAPHS = {
                  "features": "schema-forge-cli/postgres,schema-forge-cli/oauth,schema-forge-cli/sse", "feature_env": True},
     "postgres-disabled": {"key": "postgres-no-extensions", "packages": ["cli", "acton"], "portable": True,
                           "features": "schema-forge-cli/postgres", "feature_env": True},
+    "sqlite": {"key": "sqlite-extensions", "packages": ["sqlite", "acton", "cli"], "portable": True,
+               "features": "schema-forge-cli/sqlite,schema-forge-cli/oauth,schema-forge-cli/sse", "feature_env": True},
+    "sqlite-disabled": {"key": "sqlite-no-extensions", "packages": ["cli", "acton"], "portable": True,
+                        "features": "schema-forge-cli/sqlite", "feature_env": True},
     "surrealdb": {"key": "surrealdb-extensions-runner", "packages": ["cli", "acton", "surrealdb"],
                   "features": "schema-forge-cli/oauth,schema-forge-cli/sse,schema-forge-cli/test-surrealdb,schema-forge-acton/test-surrealdb,schema-forge-acton/graphql",
                   "auxiliary": [{"packages": ["test-runner"]}]},
@@ -30,6 +34,7 @@ GRAPHS = {
 LABELS = {
     "tooling": "Portable tooling", "runtime": "Portable runtime", "cli": "Server CLI",
     "postgres": "PostgreSQL and extensions", "postgres-disabled": "PostgreSQL without extensions",
+    "sqlite": "SQLite and extensions", "sqlite-disabled": "SQLite without extensions",
     "surrealdb": "SurrealDB and GraphQL", "site": "Candidate site server",
     "site-tooling": "Portable site generator", "mssql": "SQL Server", "windows": "Windows MSSQL",
 }

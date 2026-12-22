@@ -18,8 +18,8 @@ case "${COMPONENT:?COMPONENT is required}" in
 esac
 
 case "${1:?Expected tests, lint, or doctests}" in
-  tests) cargo nextest run --locked "${packages[@]}" --no-default-features "${features[@]}" --no-fail-fast ;;
-  lint) cargo clippy --locked "${packages[@]}" --no-default-features "${features[@]}" --all-targets -- -D warnings ;;
+  tests) cargo nextest run --locked "${packages[@]}" --no-default-features ${features[@]+"${features[@]}"} --no-fail-fast ;;
+  lint) cargo clippy --locked "${packages[@]}" --no-default-features ${features[@]+"${features[@]}"} --all-targets -- -D warnings ;;
   doctests)
     if [[ "$COMPONENT" != tooling ]]; then echo "Doctests belong to tooling" >&2; exit 1; fi
     cargo test --locked "${packages[@]}" --no-default-features --doc

@@ -109,14 +109,19 @@ impl SchemaUpdate {
         self.migration.is_empty() && !self.metadata_changed
     }
 
-    /// Never submit an empty migration merely to persist runtime metadata.
+    /// Persist physical DDL and updated schema metadata atomically in one
+    /// deferred-finalization transaction when steps are non-empty, or store
+    /// metadata alone when only runtime annotations changed.
     pub async fn persist(&self, backend: &dyn DynSchemaBackend) -> Result<(), CliError> {
         if !self.migration.is_empty() {
             backend
-                .apply_migration(&self.schema.name, &self.migration.steps)
+                .apply_schema_change_deferred(
+                    &self.schema.name,
+                    &self.migration.steps,
+                    Some(&self.schema),
+                )
                 .await?;
-        }
-        if self.metadata_changed {
+        } else if self.metadata_changed {
             backend.store_schema_metadata(&self.schema).await?;
         }
         Ok(())
@@ -139,6 +144,9 @@ mod tests {
         schema: Option<SchemaDefinition>,
         migrations: usize,
         writes: usize,
+        atomic_changes: usize,
+        separate_migrations: usize,
+        separate_writes: usize,
         preparations: usize,
     }
 
@@ -177,6 +185,34 @@ mod tests {
             })
         }
 
+        fn apply_schema_change_deferred<'a>(
+            &'a self,
+            _: &'a SchemaName,
+            steps: &'a [MigrationStep],
+            definition: Option<&'a SchemaDefinition>,
+        ) -> Pin<Box<dyn Future<Output = Result<(), BackendError>> + Send + Sync + 'a>> {
+            Box::pin(async move {
+                assert!(
+                    !steps.is_empty(),
+                    "metadata-only changes must not issue empty migrations"
+                );
+                if self.fail_migration {
+                    return Err(BackendError::MigrationFailed {
+                        step: "test".into(),
+                        reason: "controlled failure".into(),
+                    });
+                }
+                let mut stored = self.stored.lock().unwrap();
+                stored.atomic_changes += 1;
+                stored.migrations += 1;
+                if let Some(schema) = definition {
+                    stored.schema = Some(schema.clone());
+                    stored.writes += 1;
+                }
+                Ok(())
+            })
+        }
+
         fn apply_migration<'a>(
             &'a self,
             _: &'a SchemaName,
@@ -193,7 +229,9 @@ mod tests {
                         reason: "controlled failure".into(),
                     });
                 }
-                self.stored.lock().unwrap().migrations += 1;
+                let mut stored = self.stored.lock().unwrap();
+                stored.migrations += 1;
+                stored.separate_migrations += 1;
                 Ok(())
             })
         }
@@ -205,6 +243,7 @@ mod tests {
                 let mut stored = self.stored.lock().unwrap();
                 stored.schema = Some(schema.clone());
                 stored.writes += 1;
+                stored.separate_writes += 1;
                 Ok(())
             })
         }
@@ -562,7 +601,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn physical_changes_still_migrate_before_persisting_metadata() {
+    async fn physical_changes_persist_ddl_and_metadata_atomically_in_one_call() {
         for command in [Command::Apply, Command::Migrate] {
             let backend = Backend::default();
             command.run(&backend, schema(ORIGINAL), true).await.unwrap();
@@ -575,6 +614,9 @@ mod tests {
                 .await
                 .unwrap();
             let stored = backend.stored.lock().unwrap();
+            assert_eq!(stored.atomic_changes, 2);
+            assert_eq!(stored.separate_migrations, 0);
+            assert_eq!(stored.separate_writes, 0);
             assert_eq!(stored.migrations, 2);
             assert_eq!(stored.writes, 2);
             assert!(stored.schema.as_ref().unwrap().field("name").is_some());

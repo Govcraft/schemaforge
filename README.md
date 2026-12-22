@@ -19,7 +19,7 @@ schema Contact {
 
 From this single file, SchemaForge generates:
 
-- **Database tables** with type enforcement and constraints (SurrealDB)
+- **Database tables** with type enforcement and constraints (SurrealDB, PostgreSQL, SQLite, Microsoft SQL Server)
 - **REST API routes** with input validation for every entity
 - **Migration plans** that diff against your existing schema
 - **Cedar authorization policies** for access control
@@ -55,7 +55,7 @@ task site:dev    # regenerates the React admin and serves it on :5173
 
 Open <http://localhost:5173> and sign in with `admin` / `changeme`.
 
-The separate database server keeps demo data in memory, so nothing persists between runs; press Ctrl+C in the `task demo` terminal to stop. For a persistent SurrealDB or PostgreSQL deployment, see [Install for a Real Project](#install-for-a-real-project).
+The separate database server keeps demo data in memory, so nothing persists between runs; press Ctrl+C in the `task demo` terminal to stop. For a persistent SurrealDB, PostgreSQL, SQLite, or SQL Server deployment, see [Install for a Real Project](#install-for-a-real-project).
 
 ## Table of Contents
 
@@ -82,24 +82,31 @@ The AI agent takes this further. Describe what you need in plain English, and an
 
 ## Install for a Real Project
 
-This section walks through running SchemaForge against a real SurrealDB,
-PostgreSQL, or Microsoft SQL Server instance: install the binary, scaffold a
-project, define a schema, and serve it. If you only want to kick the tires, the
-[self-contained demo](#try-it-in-2-minutes) above is faster.
+This section walks through running SchemaForge against a SurrealDB,
+PostgreSQL, SQLite, or Microsoft SQL Server database: install the binary,
+scaffold a project, define a schema, and serve it. If you only want to kick the
+tires, the [self-contained demo](#try-it-in-2-minutes) above is faster.
 
 ### Prerequisites
 
-- A running SurrealDB 3.3+, PostgreSQL 14+, or Microsoft SQL Server instance (SurrealDB embedded mode works for development)
+- A running SurrealDB 3.3+, PostgreSQL 14+, or Microsoft SQL Server instance — or no external server at all when using the bundled SQLite backend (`sqlite://./schemaforge.db` or `sqlite::memory:`)
 - Rust 1.97.1+ only if you intend to build from source
 
 ### Install the Prebuilt Binary
 
-Each release ships a single statically-linked `schemaforge` binary for Linux x86_64, built against exactly one database backend. Pick the flavor that matches your target database and run the matching one-liner:
+Each release ships a single statically-linked `schemaforge` binary for Linux x86_64 (and aarch64 for SurrealDB, PostgreSQL, and SQLite), built against exactly one database backend. Pick the flavor that matches your target database and run the matching one-liner:
 
 ```bash
 # PostgreSQL build
 TAG=$(curl -fsSL https://api.github.com/repos/Govcraft/schemaforge/releases/latest | grep '"tag_name"' | cut -d'"' -f4) && \
   curl -fsSL "https://github.com/Govcraft/schemaforge/releases/download/${TAG}/schemaforge-${TAG}-x86_64-unknown-linux-gnu-postgres.tar.gz" \
+  | sudo tar -xz -C /usr/local/bin
+```
+
+```bash
+# SQLite build (bundled SQLite — no external database server required)
+TAG=$(curl -fsSL https://api.github.com/repos/Govcraft/schemaforge/releases/latest | grep '"tag_name"' | cut -d'"' -f4) && \
+  curl -fsSL "https://github.com/Govcraft/schemaforge/releases/download/${TAG}/schemaforge-${TAG}-x86_64-unknown-linux-gnu-sqlite.tar.gz" \
   | sudo tar -xz -C /usr/local/bin
 ```
 
@@ -125,9 +132,9 @@ For Windows with Microsoft SQL Server support, download
 Each command downloads the latest release tarball, extracts the `schemaforge` binary into `/usr/local/bin`, and leaves it immediately runnable. To install somewhere on your `PATH` without `sudo`, swap `/usr/local/bin` for a user-writable directory such as `~/.local/bin`.
 
 The backend is compiled in — there is no runtime flag to switch among PostgreSQL,
-SurrealDB, and Microsoft SQL Server. If you need multiple backends, download the
-corresponding tarballs and rename the binaries (for example `schemaforge-pg` and
-`schemaforge-mssql`).
+SQLite, SurrealDB, and Microsoft SQL Server. If you need multiple backends, download
+the corresponding tarballs and rename the binaries (for example `schemaforge-pg`,
+`schemaforge-sqlite`, and `schemaforge-mssql`).
 
 Verify the install:
 
@@ -188,6 +195,10 @@ If you need a different target triple, or want to track `main`:
 cargo install --git https://github.com/Govcraft/schemaforge schema-forge-cli \
   --no-default-features --features postgres
 
+# SQLite build (bundled SQLite 3.46+, WAL mode, zero external database server)
+cargo install --git https://github.com/Govcraft/schemaforge schema-forge-cli \
+  --no-default-features --features sqlite
+
 # SurrealDB build
 cargo install --git https://github.com/Govcraft/schemaforge schema-forge-cli \
   --no-default-features --features surrealdb
@@ -196,9 +207,11 @@ cargo install --git https://github.com/Govcraft/schemaforge schema-forge-cli \
 cargo install --git https://github.com/Govcraft/schemaforge schema-forge-cli \
   --no-default-features --features mssql
 
-# FIPS-validated PostgreSQL build (federal deployments)
+# FIPS-validated PostgreSQL or SQLite build (federal deployments)
 cargo install --git https://github.com/Govcraft/schemaforge schema-forge-cli \
   --no-default-features --features postgres,fips
+cargo install --git https://github.com/Govcraft/schemaforge schema-forge-cli \
+  --no-default-features --features sqlite,fips
 ```
 
 #### FIPS builds
@@ -222,7 +235,7 @@ Build requirements:
 - Supported platform per [aws-lc-fips-sys](https://github.com/aws/aws-lc-rs/tree/main/aws-lc-fips-sys)
 
 Note: the `surrealdb` backend pulls `rustls` with `ring` transitively and
-is **not** suitable for FIPS deployments. Pair `fips` with `postgres`.
+is **not** suitable for FIPS deployments. Pair `fips` with `postgres` or `sqlite`.
 
 [`CryptoProvider`]: https://docs.rs/rustls/0.23/rustls/crypto/struct.CryptoProvider.html
 
@@ -385,7 +398,7 @@ schemaforge entity list Contact --server https://forge.agency.gov \
 
 The full command surface, token-source precedence, output formats, exit codes, and the `[schema_forge.client]` config section are documented in [`docs/entity-cli-reference.md`](docs/entity-cli-reference.md).
 
-PostgreSQL applications can opt into [atomic conditional entity mutations](docs/conditional-entity-mutations.md) to reject stale edits and deletions. Prepare schemas explicitly with `apply --prepare-record-revisions`, then use the detail response revision as the mutation condition.
+PostgreSQL and SQLite applications can opt into [atomic conditional entity mutations](docs/conditional-entity-mutations.md) to reject stale edits and deletions. Prepare schemas explicitly with `apply --prepare-record-revisions`, then use the detail response revision as the mutation condition.
 
 ## Architecture
 
@@ -422,6 +435,7 @@ SchemaForge is a Cargo workspace of seven composable crates. Each layer depends 
 | `schema-forge-backend` | `SchemaBackend` and `EntityStore` trait definitions. Storage-agnostic interface. |
 | `schema-forge-surrealdb` | SurrealDB implementation: MigrationStep to SurrealQL compilation, entity CRUD, query translation. |
 | `schema-forge-postgres` | PostgreSQL implementation: DDL codegen, entity CRUD, query translation via SQLx. |
+| `schema-forge-sqlite` | SQLite implementation: bundled SQLite (`STRICT` tables, WAL reader pool + `BEGIN IMMEDIATE` serialized writer, coalesced 12-step shadow rebuilds, conditional mutations, create intents, certified Cedar reads) via SQLx. |
 | `schema-forge-mssql` | Microsoft SQL Server implementation: JSON document tables, schema metadata, CRUD, filtering, sorting, pagination, and aggregates via Tiberius. |
 | `schema-forge-acton` | Axum-based JSON API layer: dynamic CRUD routes, auth/login, Cedar policies, OpenAPI spec, schema registry. |
 | `schema-forge-cli` | Command-line interface: `init`, `parse`, `apply`, `migrate`, `generate`, `serve`, `inspect`, `export`, `policies`. |
@@ -636,7 +650,7 @@ schemaforge <command> [options]
 | `-v, --verbose` | Increase verbosity (`-v`, `-vv`, `-vvv`) |
 | `-q, --quiet` | Suppress non-error output |
 | `--no-color` | Disable colored output (env: `NO_COLOR`) |
-| `--db-url <url>` | SurrealDB connection URL (env: `SCHEMA_FORGE_DB_URL`) |
+| `--db-url <url>` | Database connection URL (SurrealDB, PostgreSQL, SQLite, or SQL Server; env: `SCHEMA_FORGE_DB_URL`) |
 | `--db-ns <name>` | SurrealDB namespace (env: `SCHEMA_FORGE_DB_NS`) |
 | `--db-name <name>` | SurrealDB database name (env: `SCHEMA_FORGE_DB_NAME`) |
 | `--trust-policy <path>` | Standalone trust-policy TOML; overrides `[schema_forge.signing]` (env: `SCHEMAFORGE_TRUST_POLICY`) |
@@ -1010,6 +1024,8 @@ SchemaForge is under active development. All seven crates compile and pass 1123 
 - Storage-agnostic query IR with relation traversal
 - SurrealDB backend: DDL codegen, entity CRUD, query translation
 - PostgreSQL backend: DDL codegen, entity CRUD, query translation
+- SQLite backend: bundled SQLite with `STRICT` tables, split WAL reader pool + serialized `BEGIN IMMEDIATE` writer, coalesced 12-step shadow rebuilds, conditional mutations, create intents, and certified Cedar reads
+- Microsoft SQL Server backend: JSON document storage, metadata, CRUD, filtering, sorting, pagination, and aggregates
 - Axum JSON API with dynamic CRUD routes and schema management
 - React site generator (`schemaforge site generate`) producing a Vite + Tailwind + shadcn app against the JSON API
 - Token-based authentication (PASETO) with an auth-store-backed login endpoint
@@ -1026,7 +1042,6 @@ SchemaForge is under active development. All seven crates compile and pass 1123 
 
 ### Planned
 
-- SQLite backend
 - Watch mode for hot-reloading schema changes during development
 
 ## Design Decisions
@@ -1062,7 +1077,7 @@ See the project repository for license information.
 
 Platform administrators can browse recorded audit events and verify bounded chain ranges through the [audit API](docs/audit-api-reference.md). Access is deployment-wide, uses the active framework audit store, and reports collection limits separately from local chain consistency. Available in v0.42.0.
 
-See [safe schema changes](docs/migrations/safe-schema-changes.md) for declared field renames, destructive migration opt-ins, PostgreSQL relation integrity, and explicit tenancy migrations.
+See [safe schema changes](docs/migrations/safe-schema-changes.md) for declared field renames, destructive migration opt-ins, PostgreSQL and SQLite relation integrity, and explicit tenancy migrations.
 
 See the [webhook delivery contract](docs/webhooks.md) for delivery guarantees, payload format, and destination policy.
 

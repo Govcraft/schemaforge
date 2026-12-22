@@ -172,6 +172,10 @@ database = "dev"
 # [database]
 # url = "postgres://user:pass@localhost:5432/schemaforge"
 
+# Switch to SQLite by removing [surrealdb] above and uncommenting:
+# [database]
+# url = "sqlite://./schemaforge.db"
+
 # Switch to Microsoft SQL Server by removing [surrealdb] above and uncommenting:
 # [database]
 # url = "Server=sql01;Database=schemaforge;TrustServerCertificate=true"

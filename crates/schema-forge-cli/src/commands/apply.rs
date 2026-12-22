@@ -51,7 +51,9 @@ pub(super) async fn apply_to_backend(
 ) -> Result<(), CliError> {
     super::schema_update::preflight_schema_batch(backend, schemas).await?;
     if args.prepare_record_revisions && !backend.supports_record_revisions() {
-        return Err(CliError::Config { message: "--prepare-record-revisions requires a PostgreSQL backend with record revision support".into() });
+        return Err(CliError::Config {
+            message: "--prepare-record-revisions requires a backend with record revision support (PostgreSQL or SQLite)".into(),
+        });
     }
     let mut prepared_schemas = 0usize;
     let mut total_steps = 0usize;

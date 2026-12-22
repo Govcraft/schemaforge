@@ -14,6 +14,9 @@ on:
       postgres:
         type: boolean
         default: true
+      sqlite:
+        type: boolean
+        default: true
       surrealdb:
         type: boolean
         default: true
@@ -78,6 +81,9 @@ jobs:
   postgres:
     if: github.event_name == 'workflow_dispatch' || inputs.postgres
     uses: ./.github/workflows/postgres-conditional.yml
+  sqlite:
+    if: github.event_name == 'workflow_dispatch' || inputs.sqlite
+    uses: ./.github/workflows/sqlite-integration.yml
   surrealdb:
     if: github.event_name == 'workflow_dispatch' || inputs.surrealdb
     uses: ./.github/workflows/surrealdb-runtime.yml
@@ -94,7 +100,7 @@ jobs:
       candidate-server: ${{ github.event_name == 'workflow_dispatch' || inputs.site-candidate-server }}
   passed:
     name: Verify selected component results
-    needs: [metadata, tooling, runtime, cli, postgres, surrealdb, mssql, cel, site]
+    needs: [metadata, tooling, runtime, cli, postgres, sqlite, surrealdb, mssql, cel, site]
     if: always()
     runs-on: ubuntu-24.04
     steps:

@@ -22,6 +22,7 @@ dependency declarations were changed through `cargo add` or `cargo remove`.
 | CLI and test `tokio` | Replace `full` with explicit runtime, file, I/O, network, synchronization, and timer features at their call sites | Async CLI downloads, stdout streaming, actor tests, HTTP fixtures, and database tests retain their required APIs. No SchemaForge caller requires Tokio process spawning or parking-lot integration. |
 | MSSQL `acton-service` | Disable framework defaults; retain `mssql` and `crypto-aws-lc-rs` | The backend uses `DatabaseConfig`, `create_pool`, and `MssqlPool`. The standalone backend does not run an HTTP or telemetry service. Server builds enable those capabilities through the CLI/runtime declarations. |
 | PostgreSQL `sqlx` | Disable defaults; select `runtime-tokio`, `postgres`, `json`, `chrono`, `uuid`, and `tls-rustls-aws-lc-rs` | The adapter uses runtime queries and PostgreSQL row/argument types. It does not use `query!`, derived SQLx models, `Any`, or SQLx migration helpers. TLS explicitly uses the existing AWS-LC provider. |
+| SQLite `sqlx` | Disable defaults; select `runtime-tokio`, `sqlite`, `json`, `chrono`, `uuid` | Reuses the workspace's pinned `sqlx 0.8.6` with statically bundled `libsqlite3-sys` (`bundled`), zero SQLx TLS features, and no `acton-service` dependency. CLI/runtime `sqlite` features stay isolated from `acton-service/database`. |
 | MSSQL test `testcontainers` | Remove `blocking` | SQL Server fixtures use `AsyncRunner`; no synchronous runner is used. |
 
 SQLx remains on the latest 0.8 release, 0.8.6, matching acton-service's API line
@@ -68,6 +69,10 @@ The PostgreSQL graph check now requires AWS-LC features on both SQLx and its
 core driver. It rejects competing SQLx TLS provider features, including
 features unified by another dependency, because SQLx 0.8.6 prefers Ring when
 both providers are enabled. Other dependencies may still use Ring independently.
+The SQLite graph check (`scripts/ci/check_sqlite_graph.py`) similarly verifies
+that `schema-forge-sqlite` builds stay isolated from SurrealDB, PostgreSQL,
+MSSQL, and `acton-service` database features, keep bundled SQLite enabled, leave
+extensions opt-in, and never unify competing SQLx TLS or Ring provider features.
 
 The audit retains AWS SSO and credential-process support because
 `S3Client::from_backend_config` explicitly promises the default credential

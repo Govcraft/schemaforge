@@ -11,7 +11,7 @@ import re
 import subprocess
 import tomllib
 
-SUITES = ("tooling", "runtime", "cli", "postgres", "surrealdb", "mssql", "cel", "site")
+SUITES = ("tooling", "runtime", "cli", "postgres", "sqlite", "surrealdb", "mssql", "cel", "site")
 DEPENDENCY_TABLES = ("dependencies", "dev-dependencies", "build-dependencies")
 
 
@@ -262,6 +262,8 @@ def classify(paths, before=None, after=None, full=False):
             server_commands = ("serve", "apply", "migrate", "entity", "bootstrap_admin", "login", "token", "export", "inspect", "schema_update")
             if relative in broad or any(relative.startswith(f"src/commands/{name}") for name in server_commands):
                 suites = SUITES
+            elif relative.startswith("tests/sqlite_"):
+                suites = ("sqlite",)
             else:
                 suites = ("tooling", "cli")
         elif path.startswith("crates/schema-forge-acton/"):
@@ -269,15 +271,17 @@ def classify(paths, before=None, after=None, full=False):
             if any(word in path.lower() for word in ("auth", "tenan", "cedar", "principal", "membership", "invite", "oauth", "system", "state", "shared", "extension", "creator_", "policy", "config")):
                 suites = SUITES
             else:
-                suites = ("runtime", "postgres", "surrealdb", "site")
+                suites = ("runtime", "postgres", "sqlite", "surrealdb", "site")
         elif path.startswith("crates/schema-forge-postgres/"):
             suites = ("postgres", "runtime")
+        elif path.startswith("crates/schema-forge-sqlite/"):
+            suites = ("sqlite", "runtime")
         elif path.startswith("crates/schema-forge-surrealdb/"):
             suites = ("surrealdb", "site")
         elif path.startswith("crates/schema-forge-mssql/"):
             suites = ("mssql",)
         elif path.startswith("crates/schema-forge-cel/"):
-            suites = ("cel", "tooling", "runtime", "postgres", "surrealdb", "site")
+            suites = ("cel", "tooling", "runtime", "postgres", "sqlite", "surrealdb", "site")
         # Shared crates, infrastructure, and unknown paths conservatively run all.
         for suite in suites or SUITES:
             checks[suite] = True

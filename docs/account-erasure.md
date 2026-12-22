@@ -1,6 +1,6 @@
 # Account erasure
 
-`DELETE /api/v1/forge/users/{username}` erases the stored account and its system records in one database transaction on PostgreSQL, SurrealDB and SQL Server:
+`DELETE /api/v1/forge/users/{username}` erases the stored account and its system records in one database transaction on PostgreSQL, SQLite, SurrealDB and SQL Server:
 
 1. OAuth identities referencing the account.
 2. Tenant memberships referencing the account.

@@ -33,6 +33,23 @@ pub trait SchemaBackend: Send + Sync {
         }
     }
 
+    /// Atomically apply DDL, revision invalidation, and metadata persistence in
+    /// one transaction while deferring cross-schema foreign-key finalization
+    /// (`finalizing = false`).
+    ///
+    /// Multi-schema batch callers (where forward or cyclic relations may
+    /// reference schemas created later in the same batch) should apply each
+    /// schema via this method and then call [`Self::finalize_schema_migrations`]
+    /// once every schema in the batch has been persisted.
+    fn apply_schema_change_deferred(
+        &self,
+        name: &SchemaName,
+        steps: &[MigrationStep],
+        definition: Option<&SchemaDefinition>,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send {
+        self.apply_schema_change(name, steps, definition)
+    }
+
     /// Finish cross-schema constraints after applying a batch, including legacy repair.
     /// Called only during explicit schema administration, never on a read connection.
     fn finalize_schema_migrations(&self) -> impl Future<Output = Result<(), BackendError>> + Send {

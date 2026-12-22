@@ -21,10 +21,10 @@
 
 use std::sync::Arc;
 
-use schema_forge_acton::{DynAuthStore, DynForgeBackend, SchemaForgeExtension};
+use schema_forge_acton::{DynAuthStore, SchemaForgeExtension};
 
 use crate::cli::{BootstrapAdminArgs, GlobalOpts};
-use crate::config::{load_svc_config, resolve_db_params, DbParams};
+use crate::config::{load_svc_config, resolve_db_params};
 use crate::error::CliError;
 use crate::output::OutputContext;
 
@@ -49,7 +49,7 @@ pub async fn run(
         "Connecting to backend at {}…",
         db_params.redacted_url()
     ));
-    let connected = connect(&db_params).await?;
+    let connected = super::backend::connect_handles(&db_params, false).await?;
 
     let role_ranks = schema_forge_acton::authz::RoleRanks::from_toml_file(&args.role_ranks)
         .map_err(|e| CliError::Server {
@@ -130,68 +130,6 @@ pub async fn run(
     }
 
     Ok(())
-}
-
-/// Connect-and-erase result: a [`DynForgeBackend`] for schema/entity
-/// operations and the [`DynEntityStore`] handle the auth store needs.
-struct ConnectedHandles {
-    backend: Arc<dyn DynForgeBackend>,
-    entity_store: Arc<dyn schema_forge_backend::DynEntityStore>,
-}
-
-/// Connect to the configured backend.
-async fn connect(db_params: &DbParams) -> Result<ConnectedHandles, CliError> {
-    match db_params {
-        #[cfg(feature = "surrealdb")]
-        DbParams::Surrealdb(p) => {
-            let backend = schema_forge_surrealdb::SurrealBackend::connect_with_auth(
-                &p.url,
-                &p.namespace,
-                &p.database,
-                p.username.as_deref(),
-                p.password.as_deref(),
-            )
-            .await
-            .map_err(|e| CliError::Server {
-                message: format!("SurrealDB connection failed: {e}"),
-            })?;
-            let backend = Arc::new(backend);
-            Ok(ConnectedHandles {
-                backend: backend.clone(),
-                entity_store: backend,
-            })
-        }
-        #[cfg(feature = "postgres")]
-        DbParams::Postgres(p) => {
-            let backend = schema_forge_postgres::PgBackend::connect(&p.url)
-                .await
-                .map_err(|e| CliError::Server {
-                    message: format!("PostgreSQL connection failed: {e}"),
-                })?;
-            let backend = Arc::new(backend);
-            Ok(ConnectedHandles {
-                backend: backend.clone(),
-                entity_store: backend,
-            })
-        }
-        #[cfg(feature = "mssql")]
-        DbParams::Mssql(p) => {
-            let backend = schema_forge_mssql::MssqlBackend::connect(&p.config)
-                .await
-                .map_err(|e| CliError::Server {
-                    message: format!("SQL Server connection failed: {e}"),
-                })?;
-            let backend = Arc::new(backend);
-            Ok(ConnectedHandles {
-                backend: backend.clone(),
-                entity_store: backend,
-            })
-        }
-        #[allow(unreachable_patterns)]
-        other => Err(CliError::Config {
-            message: format!("backend '{}' is not enabled in this build", other.url()),
-        }),
-    }
 }
 
 fn build_auth_store(
