@@ -2960,6 +2960,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "filetime"
+version = "0.2.30"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1255e7a9f1902190d4c10a75f2f7f495d3d3ce13e9ba26e6c48683a0f4dbed7"
+dependencies = [
+ "cfg-if",
+ "libc",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6834,11 +6844,13 @@ dependencies = [
  "acton-service",
  "assert_cmd",
  "axum",
+ "chrono",
  "clap 4.5.57",
  "clap_complete",
  "console",
  "dialoguer",
  "figment",
+ "flate2",
  "getrandom 0.3.4",
  "glob",
  "heck 0.5.0",
@@ -6849,6 +6861,7 @@ dependencies = [
  "predicates",
  "reqwest 0.13.5",
  "rust-embed",
+ "rustix 1.1.4",
  "rustls 0.23.45",
  "schema-forge-acton",
  "schema-forge-backend",
@@ -6866,6 +6879,7 @@ dependencies = [
  "sigstore-trust-root",
  "ssh-key",
  "strsim 0.11.1",
+ "tar",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -8300,6 +8314,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "tar"
+version = "0.4.47"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "371538b942cd836601a670383ddda29bd103594ebfeec5b0aa66e3de8365287c"
+dependencies = [
+ "filetime",
+ "libc",
 ]
 
 [[package]]

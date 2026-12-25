@@ -7,6 +7,19 @@ is pre-1.0; breaking changes bump the **minor** version per
 
 ## [Unreleased]
 
+### Added
+
+- `schemaforge dev` runs a project locally and restarts it when a schema,
+  policy, or `config.toml` is saved. It creates an administrator account and
+  prints the password. Files are checked first: a mistake leaves the last
+  working version running, and a change that deletes data asks for confirmation
+  and suggests `@renamed_from` for a likely rename.
+- With the PostgreSQL build, `dev` needs no database. It downloads PostgreSQL
+  17.11 once, verifies its pinned SHA-256, and runs it on a private loopback
+  port, in memory where the platform allows. `--keep` keeps the data between
+  runs, `--db-url` uses another database, and `--postgres-bin` uses an installed
+  PostgreSQL. A database on another machine needs `--allow-remote-database`.
+
 ### Fixed
 
 - `schemaforge init` now scaffolds a project that starts. `config.toml` selects
@@ -34,6 +47,7 @@ is pre-1.0; breaking changes bump the **minor** version per
 
 ### Changed
 
+- `schemaforge init` points to `schemaforge dev` as the next step.
 - The README no longer documents the removed `generate` command and AI agent,
   or entity and OpenAPI URLs the server does not provide.
 

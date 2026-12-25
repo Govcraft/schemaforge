@@ -5,6 +5,8 @@ pub mod bootstrap_admin;
 pub mod codegen;
 pub mod completions;
 #[cfg(feature = "server")]
+pub mod dev;
+#[cfg(feature = "server")]
 pub mod entity;
 #[cfg(feature = "server")]
 pub mod export;

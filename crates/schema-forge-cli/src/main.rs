@@ -37,6 +37,8 @@ async fn main() {
         #[cfg(feature = "server")]
         cli::Commands::Migrate(args) => commands::migrate::run(args, &cli.global, &output).await,
         #[cfg(feature = "server")]
+        cli::Commands::Dev(args) => commands::dev::run(args, cli.global, &output).await,
+        #[cfg(feature = "server")]
         cli::Commands::Serve(args) => commands::serve::run(args, &cli.global, &output).await,
         #[cfg(feature = "server")]
         cli::Commands::Export { command } => {

@@ -110,6 +110,16 @@ pub enum Commands {
     #[cfg(feature = "server")]
     Migrate(MigrateArgs),
 
+    /// Run the project locally and reload it when files change
+    #[cfg(feature = "server")]
+    #[command(
+        long_about = "Run the project locally and reload it when files change.\n\n\
+        Creates an administrator account and prints its password. A save that does not \
+        parse or validate leaves the last working version running, and a save that would \
+        delete data asks first. For local development only; use `serve` for deployments."
+    )]
+    Dev(DevArgs),
+
     /// Start acton-service with SchemaForge extension
     #[cfg(feature = "server")]
     Serve(ServeArgs),
@@ -747,6 +757,64 @@ pub struct MigrateArgs {
     pub schema: Option<String>,
 }
 
+/// Arguments for `schemaforge dev`.
+#[cfg(feature = "server")]
+#[derive(Args)]
+pub struct DevArgs {
+    /// Keep the database in .schemaforge/dev between runs, instead of starting
+    /// with an empty one held in memory where possible
+    #[cfg(feature = "postgres")]
+    #[arg(long)]
+    pub keep: bool,
+
+    /// Port to listen on (default: configuration, then 3000)
+    #[arg(short = 'p', long = "port")]
+    pub port: Option<u16>,
+
+    /// Directory of schema files to run and watch
+    #[arg(long = "schemas", default_value = "schemas/")]
+    pub schema_dir: PathBuf,
+
+    /// Username of the administrator account to create
+    #[arg(long = "admin-user", env = "FORGE_ADMIN_USER", default_value = "admin")]
+    pub admin_user: String,
+
+    /// Administrator password (default: generated once for each project)
+    #[arg(
+        long = "admin-password",
+        env = "FORGE_ADMIN_PASSWORD",
+        hide_env_values = true
+    )]
+    pub admin_password: Option<String>,
+
+    /// Apply changes that delete data without asking
+    #[arg(long)]
+    pub allow_destructive_migrations: bool,
+
+    /// Allow a database on another machine. Every save can change it
+    #[arg(long)]
+    pub allow_remote_database: bool,
+
+    /// Run PostgreSQL from this directory (holding initdb and pg_ctl) instead
+    /// of downloading it
+    #[cfg(feature = "postgres")]
+    #[arg(long, value_name = "DIR", env = "SCHEMAFORGE_DEV_POSTGRES_BIN")]
+    pub postgres_bin: Option<PathBuf>,
+
+    /// Do not open the console in a browser
+    #[arg(long)]
+    pub no_open: bool,
+
+    /// Role hierarchy file
+    #[arg(long = "role-ranks", default_value = "policies/role_ranks.toml")]
+    pub role_ranks: PathBuf,
+
+    /// Directory of custom Cedar policies (default: configuration, then
+    /// policies/custom)
+    #[arg(long = "custom-dir")]
+    pub custom_dir: Option<PathBuf>,
+}
+
 /// Arguments for `schema-forge serve`.
 #[cfg(feature = "server")]
 #[derive(Args)]
@@ -767,7 +835,7 @@ pub struct ServeArgs {
     #[arg(long = "schemas", default_value = "schemas/")]
     pub schema_dir: PathBuf,
 
-    /// Watch schema files for changes and hot-reload (not yet implemented)
+    /// Not implemented; use `schemaforge dev` to reload on changes
     #[arg(short = 'w', long = "watch")]
     pub watch: bool,
 
@@ -832,6 +900,11 @@ pub struct ServeArgs {
     /// Missing explicitly-named directories are treated as empty.
     #[arg(long = "custom-dir")]
     pub custom_dir: Option<PathBuf>,
+
+    /// Set by `schemaforge dev`: stop when standard input closes, and accept
+    /// webhooks whose address cannot be resolved, as when working offline.
+    #[arg(long, hide = true)]
+    pub supervised: bool,
 }
 
 /// Export subcommands.

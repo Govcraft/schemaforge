@@ -60,7 +60,7 @@ jobs:
         run: cargo nextest run --locked -p schema-forge-postgres -p schema-forge-acton -p schema-forge-cli --no-default-features --features "$CARGO_FEATURES" --no-fail-fast
       - name: Test live storage, HTTP, identity, events, and create intents
         if: ${{ !cancelled() }}
-        run: cargo nextest run --locked -p schema-forge-postgres -p schema-forge-acton -p schema-forge-cli --no-default-features --features "$CARGO_FEATURES" --run-ignored only -E 'package(schema-forge-postgres) | (package(schema-forge-acton) & binary(/^postgres_/)) | (package(schema-forge-cli) & binary(first_run_postgres))' --no-fail-fast
+        run: cargo nextest run --locked -p schema-forge-postgres -p schema-forge-acton -p schema-forge-cli --no-default-features --features "$CARGO_FEATURES" --run-ignored only -E 'package(schema-forge-postgres) | (package(schema-forge-acton) & binary(/^postgres_/)) | (package(schema-forge-cli) & binary(/^(first_run|dev)_postgres$/))' --no-fail-fast
       - name: Deny PostgreSQL consumer lints
         if: ${{ !cancelled() }}
         run: cargo clippy --locked -p schema-forge-postgres -p schema-forge-acton -p schema-forge-cli --no-default-features --features "$CARGO_FEATURES" --all-targets -- -D warnings

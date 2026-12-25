@@ -86,7 +86,8 @@ project, define a schema, and serve it. If you only want to kick the tires, the
 
 ### Prerequisites
 
-- A running SurrealDB 3.3+, PostgreSQL 14+, or Microsoft SQL Server instance. `schemaforge init` prints a one-line Docker command for local development
+- Nothing else to develop locally with the PostgreSQL build: [`schemaforge dev`](#develop-locally) runs its own database
+- A running SurrealDB 3.3+, PostgreSQL 14+, or Microsoft SQL Server instance for deployments, and for local development with the other builds
 - Rust 1.97.1+ only if you intend to build from source
 
 ### Install the Prebuilt Binary
@@ -281,15 +282,25 @@ my-platform/
 └── k8s/
 ```
 
-`config.toml` connects to the database your `schemaforge` binary was built for, using local development credentials. Start the matching database with the command `init` prints. For the PostgreSQL build:
-
-```bash
-docker run -d -p 127.0.0.1:5432:5432 -e POSTGRES_PASSWORD=postgres postgres:17
-```
-
-To use a database you already run, edit the URL in `config.toml`, or pass `--db-url`.
+`config.toml` connects `serve` to the database your `schemaforge` binary was built for, using local development credentials. Edit the URL to use your own database, or pass `--db-url`.
 
 The generated `config.toml` is seeded with `[schema_forge] project_name = "my-platform"` — the human-facing name shown to users in invitation emails and used as the default email `From` display-name. Edit it to whatever your users should recognize.
+
+### Develop Locally
+
+```bash
+schemaforge dev
+```
+
+`dev` prints an address and an administrator password, then restarts the server whenever you save a schema, policy, or `config.toml`. With the PostgreSQL build it needs no database: it downloads PostgreSQL 17 once (about 12 MB on Linux and macOS, 50 MB on Windows), verifies its checksum, and runs it privately on your machine.
+
+- **Your data lasts until you stop `dev`.** On Linux the database lives in memory; elsewhere, or when shared memory is small, it uses a temporary folder. Saving a schema migrates the data that is there. Pass `--keep` to keep the database in `.schemaforge/dev` between runs.
+- **A save with a mistake changes nothing.** The error is shown and the last working version keeps running.
+- **A save that deletes data asks first**, and suggests `@renamed_from` when it looks like a rename.
+
+Each in-memory run starts empty, so it cannot show how a change affects data you already have. Try migrations on a copy of real data before deploying them.
+
+To use another database, pass `--db-url`. `dev` refuses one on another machine unless you add `--allow-remote-database`, because every save can change it. The SurrealDB and SQL Server builds use the database in `config.toml`; `init` prints how to start one. PostgreSQL refuses to run as root, so in a container either switch to a normal user or pass `--db-url`. Without access to GitHub, point `--postgres-bin` at an installed PostgreSQL.
 
 ### Define a Schema
 
@@ -326,7 +337,7 @@ schema Contact {
 }
 ```
 
-### Validate and Serve
+### Deploy with `serve`
 
 ```bash
 # Parse and validate your schemas
@@ -338,7 +349,7 @@ schemaforge serve --admin-password <password>
 
 `serve` listens on <http://127.0.0.1:3000>. Release builds include an admin console at <http://127.0.0.1:3000/console>; sign in as `admin` with the password you chose. The password is only used to create the first administrator, so later starts can omit it.
 
-`serve` applies safe schema changes when it starts. After editing a schema, restart it. To preview or apply changes separately:
+`serve` applies safe schema changes when it starts. After editing a schema, restart it; use `schemaforge dev` while developing. To preview or apply changes separately:
 
 ```bash
 schemaforge apply --dry-run
@@ -605,6 +616,7 @@ schemaforge <command> [options]
 | `parse <paths>` | Validate `.schema` files and show diagnostics (`--print` for round-trip output) |
 | `apply <paths>` | Apply schemas to the backend (`--dry-run`, `--force`, `--with-policies`) |
 | `migrate <paths>` | Show migration plan (`--execute` to apply, `--schema` for a specific schema) |
+| `dev` | Run the project locally and reload it when files change (`--keep`, `--port`, `--db-url`) |
 | `serve` | Start HTTP server with dynamic routes (`--host`, `--port`, `--admin-password`) |
 | `login` | Authenticate against a running instance and cache a Bearer token (`--username`, `--password-stdin`, `--print-token`) |
 | `entity <verb>` | Call entity REST endpoints on a running instance: `list`, `get`, `create`, `replace`, `patch`, `delete`, `query` (see [`docs/entity-cli-reference.md`](docs/entity-cli-reference.md)) |
