@@ -767,7 +767,7 @@ pub struct ServeArgs {
     #[arg(long = "schemas", default_value = "schemas/")]
     pub schema_dir: PathBuf,
 
-    /// Watch schema files for changes and hot-reload
+    /// Watch schema files for changes and hot-reload (not yet implemented)
     #[arg(short = 'w', long = "watch")]
     pub watch: bool,
 

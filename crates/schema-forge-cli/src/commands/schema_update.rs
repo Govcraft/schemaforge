@@ -35,12 +35,38 @@ pub(super) fn validate_tenant_hierarchy(proposed: &[SchemaDefinition]) -> Result
     Ok(())
 }
 
+/// Refuse relations to undefined schemas before anything is persisted.
+///
+/// Only the schemas being applied are checked. `proposed` supplies the names
+/// already registered; built-in schemas count as defined because `serve`
+/// registers them.
+pub(super) fn validate_relation_targets(
+    proposed: &[SchemaDefinition],
+    desired: &[SchemaDefinition],
+) -> Result<(), CliError> {
+    let mut known = super::relation_targets::system_schema_names();
+    known.extend(proposed.iter().map(|schema| schema.name.to_string()));
+    let missing = super::relation_targets::find_missing(desired, &known);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let details: Vec<_> = missing.iter().map(|item| format!("  {item}")).collect();
+    Err(CliError::Config {
+        message: format!(
+            "relation target not found; no schemas were applied:\n{}\nCorrect the name, or add the missing schema to the files you are applying.",
+            details.join("\n")
+        ),
+    })
+}
+
 pub(super) async fn preflight_schema_batch(
     backend: &dyn DynSchemaBackend,
     desired: &[SchemaDefinition],
 ) -> Result<(), CliError> {
     let existing = backend.list_schema_metadata().await?;
-    validate_tenant_hierarchy(&merge_schema_definitions(existing, desired))
+    let proposed = merge_schema_definitions(existing, desired);
+    validate_relation_targets(&proposed, desired)?;
+    validate_tenant_hierarchy(&proposed)
 }
 
 /// Refuse a known destructive batch before any schema or revision writes.

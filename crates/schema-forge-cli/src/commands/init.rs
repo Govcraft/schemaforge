@@ -26,7 +26,8 @@ pub async fn run(
     // Generate config.toml with defaults, branding it with the project name so
     // user-facing flows (invitation emails) read with the application's name
     // out of the box rather than the SchemaForge engine name.
-    create_config_file(&project_dir, &args.name)?;
+    let database = ScaffoldDatabase::for_build();
+    create_config_file(&project_dir, &args.name, database)?;
 
     // Output summary
     match output.mode {
@@ -40,9 +41,14 @@ pub async fn run(
             println!();
             println!("Next steps:");
             println!("  cd {}", args.name);
-            println!("  schema-forge parse           Validate schemas");
-            println!("  schema-forge generate         Design schemas with AI");
-            println!("  schema-forge serve            Start the development server");
+            println!();
+            println!("  Start a database, or point config.toml at one you already run:");
+            println!("    {}", database.start_hint());
+            println!();
+            println!("  schemaforge parse                              Validate schemas");
+            println!("  schemaforge serve --admin-password <password>  Start the server");
+            println!();
+            println!("  Then sign in as 'admin' at the address it prints.");
         }
         OutputMode::Json => {
             let json = serde_json::json!({
@@ -72,6 +78,110 @@ enum Template {
     ApiOnly,
 }
 
+/// Database the scaffolded `config.toml` connects to.
+///
+/// Release binaries include exactly one backend, so the scaffold must select
+/// the one this binary can use; any other choice cannot start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScaffoldDatabase {
+    Surrealdb,
+    Postgres,
+    Mssql,
+}
+
+const SURREALDB_CONFIG: &str = r#"[surrealdb]
+url = "ws://localhost:8000"
+namespace = "schemaforge"
+database = "dev"
+# Local development credentials. Change them for any shared deployment.
+username = "root"
+password = "root"
+"#;
+
+const POSTGRES_CONFIG: &str = r#"[database]
+# Local development credentials. Change them for any shared deployment.
+url = "postgres://postgres:postgres@localhost:5432/postgres"
+"#;
+
+const MSSQL_CONFIG: &str = r#"[database]
+url = "Server=localhost;Database=schemaforge;TrustServerCertificate=true"
+mssql_auth = "integrated" # SSPI on Windows; Kerberos/GSSAPI on Unix
+"#;
+
+impl ScaffoldDatabase {
+    const ALL: [Self; 3] = [Self::Surrealdb, Self::Postgres, Self::Mssql];
+
+    fn for_build() -> Self {
+        if cfg!(feature = "surrealdb") {
+            Self::Surrealdb
+        } else if cfg!(feature = "postgres") {
+            Self::Postgres
+        } else if cfg!(feature = "mssql") {
+            Self::Mssql
+        } else {
+            // Offline tooling builds connect to nothing; keep the default.
+            Self::Surrealdb
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Surrealdb => "SurrealDB",
+            Self::Postgres => "PostgreSQL",
+            Self::Mssql => "Microsoft SQL Server",
+        }
+    }
+
+    fn config(self) -> &'static str {
+        match self {
+            Self::Surrealdb => SURREALDB_CONFIG,
+            Self::Postgres => POSTGRES_CONFIG,
+            Self::Mssql => MSSQL_CONFIG,
+        }
+    }
+
+    /// Command or instruction matching the scaffolded connection settings.
+    fn start_hint(self) -> &'static str {
+        match self {
+            Self::Surrealdb => {
+                "docker run -d -p 127.0.0.1:8000:8000 surrealdb/surrealdb:v3.3.0 \
+                 start --user root --pass root"
+            }
+            Self::Postgres => {
+                "docker run -d -p 127.0.0.1:5432:5432 -e POSTGRES_PASSWORD=postgres postgres:17"
+            }
+            Self::Mssql => "create a SQL Server database named 'schemaforge'",
+        }
+    }
+
+    /// The active section, then the alternatives commented out.
+    fn render(self) -> String {
+        let mut rendered = self.config().to_string();
+        for other in Self::ALL.into_iter().filter(|other| *other != self) {
+            rendered.push_str(&format!(
+                "\n# For {name}, use a schemaforge build for {name} and replace the\n\
+                 # section above with:\n",
+                name = other.label()
+            ));
+            for line in other.config().lines() {
+                rendered.push_str(&format!("# {line}\n"));
+            }
+        }
+        rendered
+    }
+}
+
+/// Starter role hierarchy. `serve` refuses to run without this file.
+const ROLE_RANKS: &str = r#"# Role hierarchy for user management: nobody can see, edit, or grant roles to a
+# user who outranks them. Higher numbers outrank lower ones.
+#
+# Give each role you name in @access(...) a rank here. The built-in
+# `platform_admin` role always ranks highest and must not be listed.
+[roles]
+admin  = 1000
+member = 100
+"#;
+
 fn validate_template(name: &str) -> Result<Template, CliError> {
     match name {
         "minimal" => Ok(Template::Minimal),
@@ -100,17 +210,21 @@ fn create_project_structure(project_dir: &Path, template: Template) -> Result<()
 "#;
     write_file(&project_dir.join("schemas/example.schema"), example_schema)?;
 
+    // Never replace an existing hierarchy or ignore list under --force.
+    create_dir(&project_dir.join("policies"))?;
+    write_file_if_absent(&project_dir.join("policies/role_ranks.toml"), ROLE_RANKS)?;
+    // `serve` generates the token signing key here on first start.
+    write_file_if_absent(&project_dir.join(".gitignore"), "/keys/\n")?;
+
     match template {
         Template::Minimal => {
-            // Just schemas/ and config.toml (config created separately)
+            // Nothing beyond the files every template needs.
         }
         Template::ApiOnly => {
-            create_dir(&project_dir.join("policies"))?;
             create_dir(&project_dir.join("policies/generated"))?;
             create_dir(&project_dir.join("policies/custom"))?;
         }
         Template::Full => {
-            create_dir(&project_dir.join("policies"))?;
             create_dir(&project_dir.join("policies/generated"))?;
             create_dir(&project_dir.join("policies/custom"))?;
 
@@ -148,7 +262,11 @@ fn toml_escape_basic(s: &str) -> String {
     out
 }
 
-fn create_config_file(project_dir: &Path, project_name: &str) -> Result<(), CliError> {
+fn create_config_file(
+    project_dir: &Path,
+    project_name: &str,
+    database: ScaffoldDatabase,
+) -> Result<(), CliError> {
     // Schema-forge uses acton-service's canonical config layout: SurrealDB
     // settings live under [surrealdb], SQL database settings under [database].
     // CLI flags (`--db-url`, `--db-ns`, `--db-name`) and `ACTON_*` env vars
@@ -162,20 +280,17 @@ fn create_config_file(project_dir: &Path, project_name: &str) -> Result<(), CliE
         toml_escape_basic(project_name)
     );
     let config_content = format!(
-        "{project_name_block}{}",
-        r#"[surrealdb]
-url = "ws://localhost:8000"
-namespace = "schemaforge"
-database = "dev"
-
-# Switch to PostgreSQL by removing [surrealdb] above and uncommenting:
-# [database]
-# url = "postgres://user:pass@localhost:5432/schemaforge"
-
-# Switch to Microsoft SQL Server by removing [surrealdb] above and uncommenting:
-# [database]
-# url = "Server=sql01;Database=schemaforge;TrustServerCertificate=true"
-# mssql_auth = "integrated" # SSPI on Windows; Kerberos/GSSAPI on Unix
+        "{project_name_block}{}{}",
+        database.render(),
+        r#"
+# Signs login tokens. The key file is generated on first start; keep it secret
+# and out of version control. Replacing it signs everyone out.
+[token]
+format = "paseto"
+version = "v4"
+purpose = "local"
+key_path = "./keys/paseto.key"
+issuer = "schemaforge"
 
 # Accept Windows identities from a reverse proxy that terminates Negotiate.
 # The proxy must authenticate to SchemaForge with a client certificate whose
@@ -270,22 +385,30 @@ fn write_file(path: &Path, content: &str) -> Result<(), CliError> {
     })
 }
 
+fn write_file_if_absent(path: &Path, content: &str) -> Result<(), CliError> {
+    if path.exists() {
+        return Ok(());
+    }
+    write_file(path, content)
+}
+
 fn print_project_tree(project_dir: &Path, template: Template) {
     let name = project_dir.display();
     println!("  {name}/");
+    println!("    .gitignore");
     println!("    config.toml");
     println!("    schemas/");
     println!("      example.schema");
+    println!("    policies/");
+    println!("      role_ranks.toml");
 
     match template {
         Template::Minimal => {}
         Template::ApiOnly => {
-            println!("    policies/");
             println!("      generated/");
             println!("      custom/");
         }
         Template::Full => {
-            println!("    policies/");
             println!("      generated/");
             println!("      custom/");
             println!("    Dockerfile");
@@ -355,7 +478,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("test-project");
         std::fs::create_dir_all(&project).unwrap();
-        create_config_file(&project, "test-project").unwrap();
+        create_config_file(&project, "test-project", ScaffoldDatabase::Surrealdb).unwrap();
         let content = std::fs::read_to_string(project.join("config.toml")).unwrap();
         let parsed: toml::Value = toml::from_str(&content).unwrap();
         // Template uses acton-service's canonical layout: SurrealDB lives
@@ -373,11 +496,67 @@ mod tests {
     }
 
     #[test]
+    fn config_selects_only_the_requested_database_and_enables_login() {
+        for (database, active, inactive, needle) in [
+            (
+                ScaffoldDatabase::Surrealdb,
+                "surrealdb",
+                "database",
+                "ws://",
+            ),
+            (
+                ScaffoldDatabase::Postgres,
+                "database",
+                "surrealdb",
+                "postgres://",
+            ),
+            (ScaffoldDatabase::Mssql, "database", "surrealdb", "Server="),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            create_config_file(dir.path(), "app", database).unwrap();
+            let content = fs::read_to_string(dir.path().join("config.toml")).unwrap();
+            let parsed: toml::Value = toml::from_str(&content).unwrap();
+            assert!(parsed.get(inactive).is_none(), "{database:?}");
+            let url = parsed[active]["url"].as_str().unwrap();
+            assert!(url.starts_with(needle), "{database:?}: {url}");
+            assert_eq!(parsed["token"]["format"].as_str(), Some("paseto"));
+        }
+    }
+
+    #[test]
+    fn every_template_has_role_ranks_and_ignores_keys() {
+        for template in [Template::Minimal, Template::Full, Template::ApiOnly] {
+            let dir = tempfile::tempdir().unwrap();
+            create_project_structure(dir.path(), template).unwrap();
+            let ranks = fs::read_to_string(dir.path().join("policies/role_ranks.toml")).unwrap();
+            let parsed: toml::Value = toml::from_str(&ranks).unwrap();
+            assert!(parsed["roles"].get("admin").is_some());
+            let ignored = fs::read_to_string(dir.path().join(".gitignore")).unwrap();
+            assert!(ignored.contains("/keys/"));
+        }
+    }
+
+    #[test]
+    fn rescaffolding_keeps_an_existing_role_hierarchy() {
+        let dir = tempfile::tempdir().unwrap();
+        create_project_structure(dir.path(), Template::Minimal).unwrap();
+        let ranks = dir.path().join("policies/role_ranks.toml");
+        fs::write(&ranks, "[roles]\nauditor = 7\n").unwrap();
+        create_project_structure(dir.path(), Template::Full).unwrap();
+        assert!(fs::read_to_string(&ranks).unwrap().contains("auditor"));
+    }
+
+    #[test]
     fn create_config_file_brands_project_name() {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("bobs-dogs");
         std::fs::create_dir_all(&project).unwrap();
-        create_config_file(&project, "Bob's Dog Scheduling").unwrap();
+        create_config_file(
+            &project,
+            "Bob's Dog Scheduling",
+            ScaffoldDatabase::Surrealdb,
+        )
+        .unwrap();
         let content = std::fs::read_to_string(project.join("config.toml")).unwrap();
         let parsed: toml::Value = toml::from_str(&content).unwrap();
         assert_eq!(
@@ -396,7 +575,7 @@ mod tests {
         let project = dir.path().join("quoted");
         std::fs::create_dir_all(&project).unwrap();
         // A name with a double-quote and backslash must not break the TOML.
-        create_config_file(&project, r#"Ann "Q" \ Co"#).unwrap();
+        create_config_file(&project, r#"Ann "Q" \ Co"#, ScaffoldDatabase::Surrealdb).unwrap();
         let content = std::fs::read_to_string(project.join("config.toml")).unwrap();
         let parsed: toml::Value = toml::from_str(&content).unwrap();
         assert_eq!(
@@ -418,7 +597,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("test-project");
         std::fs::create_dir_all(&project).unwrap();
-        create_config_file(&project, "test-project").unwrap();
+        create_config_file(&project, "test-project", ScaffoldDatabase::Surrealdb).unwrap();
         let content = std::fs::read_to_string(project.join("config.toml")).unwrap();
         let parsed: toml::Value = toml::from_str(&content).unwrap();
         // [schema_forge] now exists (it carries project_name), but the
@@ -452,7 +631,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("test-project");
         std::fs::create_dir_all(&project).unwrap();
-        create_config_file(&project, "test-project").unwrap();
+        create_config_file(&project, "test-project", ScaffoldDatabase::Surrealdb).unwrap();
         let content = std::fs::read_to_string(project.join("config.toml")).unwrap();
 
         // Pull every line in the [schema_forge.signing] commented

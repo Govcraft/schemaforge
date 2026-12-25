@@ -60,15 +60,10 @@ fn write_new_paseto_key(path: &std::path::Path) -> Result<(), CliError> {
         }
     }
 
-    // Generate 32 random bytes from OS entropy
-    use std::io::Read;
+    // Generate 32 random bytes from OS entropy, on every supported platform.
     let mut key = [0u8; 32];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut key))
-        .map_err(|e| CliError::Io {
-            path: std::path::PathBuf::from("/dev/urandom"),
-            source: e,
-        })?;
+    getrandom::fill(&mut key)
+        .map_err(|e| CliError::Other(format!("could not read OS randomness: {e}")))?;
     std::fs::write(path, key).map_err(|e| CliError::Io {
         path: path.to_path_buf(),
         source: e,
@@ -95,7 +90,7 @@ fn generate(args: GenerateTokenArgs, output: &OutputContext) -> Result<(), CliEr
     if !key_path.exists() {
         return Err(CliError::Config {
             message: format!(
-                "key file not found at {}. Run `schema-forge token init-key` first.",
+                "key file not found at {}. Run `schemaforge token init-key` first.",
                 key_path.display()
             ),
         });

@@ -2,7 +2,7 @@
 
 **Define your data model once. Get migrations, CRUD endpoints, and API docs automatically.**
 
-SchemaForge is a Rust toolkit that turns human-readable schema definitions into fully operational backends -- no recompilation required. Write a schema file (or describe what you need in plain English), and SchemaForge generates database tables, CRUD API endpoints, migrations, authorization policies, and API documentation at runtime.
+SchemaForge is a Rust toolkit that turns human-readable schema definitions into fully operational backends -- no recompilation required. Write a schema file, and SchemaForge generates database tables, CRUD API endpoints, migrations, authorization policies, and API documentation at runtime.
 
 ```
 schema Contact {
@@ -65,7 +65,6 @@ The separate database server keeps demo data in memory, so nothing persists betw
 - [Architecture](#architecture)
 - [SchemaDSL Reference](#schemadsl-reference)
 - [CLI Reference](#cli-reference)
-- [AI Agent](#ai-agent)
 - [Programmatic Usage](#programmatic-usage)
 - [Federal Deployment](#federal-deployment)
 - [Project Status](#project-status)
@@ -78,8 +77,6 @@ Traditional backend development requires you to define your model in code, write
 
 SchemaForge collapses that workflow. One schema file is the single source of truth for your entire entity lifecycle. Change the schema, and everything downstream updates automatically: migrations are computed by diffing versions, routes adapt, validation adjusts, and the OpenAPI spec regenerates.
 
-The AI agent takes this further. Describe what you need in plain English, and an LLM generates the schema, validates it through the tool execution loop (self-correcting any errors), and applies it to your database -- all without writing DSL by hand.
-
 ## Install for a Real Project
 
 This section walks through running SchemaForge against a real SurrealDB,
@@ -89,7 +86,7 @@ project, define a schema, and serve it. If you only want to kick the tires, the
 
 ### Prerequisites
 
-- A running SurrealDB 3.3+, PostgreSQL 14+, or Microsoft SQL Server instance (SurrealDB embedded mode works for development)
+- A running SurrealDB 3.3+, PostgreSQL 14+, or Microsoft SQL Server instance. `schemaforge init` prints a one-line Docker command for local development
 - Rust 1.97.1+ only if you intend to build from source
 
 ### Install the Prebuilt Binary
@@ -272,16 +269,25 @@ This creates:
 
 ```
 my-platform/
-├── Cargo.toml
+├── .gitignore            # excludes the generated token signing key
 ├── config.toml
-├── acton-ai.toml
 ├── schemas/
+│   └── example.schema
 ├── policies/
+│   ├── role_ranks.toml   # role hierarchy for user management
 │   ├── generated/
 │   └── custom/
-└── src/
-    └── main.rs
+├── Dockerfile
+└── k8s/
 ```
+
+`config.toml` connects to the database your `schemaforge` binary was built for, using local development credentials. Start the matching database with the command `init` prints. For the PostgreSQL build:
+
+```bash
+docker run -d -p 127.0.0.1:5432:5432 -e POSTGRES_PASSWORD=postgres postgres:17
+```
+
+To use a database you already run, edit the URL in `config.toml`, or pass `--db-url`.
 
 The generated `config.toml` is seeded with `[schema_forge] project_name = "my-platform"` — the human-facing name shown to users in invitation emails and used as the default email `From` display-name. Edit it to whatever your users should recognize.
 
@@ -320,51 +326,41 @@ schema Contact {
 }
 ```
 
-### Validate, Apply, and Serve
+### Validate and Serve
 
 ```bash
 # Parse and validate your schemas
-schemaforge parse schemas/
+schemaforge parse
 
-# Apply schemas to SurrealDB (creates tables, fields, indexes)
-schemaforge apply schemas/ --db-url ws://localhost:8000
-
-# Preview migration steps without applying
-schemaforge apply schemas/ --dry-run
-
-# Start the API server with dynamic CRUD routes
-schemaforge serve --schemas schemas/ --db-url ws://localhost:8000 --db-ns app --db-name main
+# Apply the schemas and start the server
+schemaforge serve --admin-password <password>
 ```
 
-Once served, every registered schema automatically gets REST endpoints:
+`serve` listens on <http://127.0.0.1:3000>. Release builds include an admin console at <http://127.0.0.1:3000/console>; sign in as `admin` with the password you chose. The password is only used to create the first administrator, so later starts can omit it.
 
-```
-POST   /forge/entities/contact        Create a contact
-GET    /forge/entities/contact        List/query contacts
-GET    /forge/entities/contact/:id    Get a contact by ID
-PUT    /forge/entities/contact/:id    Update a contact
-DELETE /forge/entities/contact/:id    Delete a contact
-
-GET    /forge/schemas                 List all schemas
-GET    /forge/openapi.json            Dynamic OpenAPI specification
-```
-
-The paths above use the unversioned `/forge/...` prefix. The `schemaforge entity` CLI calls the same routes under the versioned base `/api/v1/forge/...`; see [Drive a running instance over HTTP](#drive-a-running-instance-over-http) below.
-
-### Generate Schemas with AI
-
-Instead of writing DSL by hand, describe what you need:
+`serve` applies safe schema changes when it starts. After editing a schema, restart it. To preview or apply changes separately:
 
 ```bash
-# One-shot generation
-schemaforge generate "A ticketing system with tickets linked to contacts,
-    priority levels, status tracking, and assignment" --batch -o schemas/ticketing.schema
-
-# Interactive conversational mode
-schemaforge generate
+schemaforge apply --dry-run
+schemaforge apply
 ```
 
-The AI agent calls `list_schemas` to see what already exists, generates DSL, calls `validate_schema` to check correctness, fixes any errors automatically, and applies the result after confirmation. No custom retry logic -- the LLM's tool execution loop handles self-correction naturally.
+Every registered schema automatically gets REST endpoints. All except login require a Bearer token:
+
+```
+POST   /api/v1/forge/auth/login                     Exchange credentials for a token
+
+POST   /api/v1/forge/schemas/Contact/entities       Create a contact
+GET    /api/v1/forge/schemas/Contact/entities       List/query contacts
+GET    /api/v1/forge/schemas/Contact/entities/:id   Get a contact by ID
+PUT    /api/v1/forge/schemas/Contact/entities/:id   Replace a contact
+PATCH  /api/v1/forge/schemas/Contact/entities/:id   Update some fields
+DELETE /api/v1/forge/schemas/Contact/entities/:id   Delete a contact
+
+GET    /api/v1/forge/schemas                        List all schemas
+```
+
+Export an OpenAPI specification with `schemaforge export openapi -o openapi.json`.
 
 ### Drive a running instance over HTTP
 
@@ -393,10 +389,6 @@ SchemaForge is a Cargo workspace of seven composable crates. Each layer depends 
 
 ```
                             ┌─────────────────┐
-  "I need a CRM..."  ─────>│ schema-forge-ai  │ LLM agent + tools
-                            └────────┬────────┘
-                                     │ generates DSL
-                            ┌────────▼────────┐
   .schema files  ──────────>│ schema-forge-dsl │ lexer + parser + printer
                             └────────┬────────┘
                                      │ produces SchemaDefinition
@@ -424,7 +416,7 @@ SchemaForge is a Cargo workspace of seven composable crates. Each layer depends 
 | `schema-forge-postgres` | PostgreSQL implementation: DDL codegen, entity CRUD, query translation via SQLx. |
 | `schema-forge-mssql` | Microsoft SQL Server implementation: JSON document tables, schema metadata, CRUD, filtering, sorting, pagination, and aggregates via Tiberius. |
 | `schema-forge-acton` | Axum-based JSON API layer: dynamic CRUD routes, auth/login, Cedar policies, OpenAPI spec, schema registry. |
-| `schema-forge-cli` | Command-line interface: `init`, `parse`, `apply`, `migrate`, `generate`, `serve`, `inspect`, `export`, `policies`. |
+| `schema-forge-cli` | Command-line interface: `init`, `parse`, `apply`, `migrate`, `serve`, `inspect`, `export`, `policies`. |
 
 ### Core Type System
 
@@ -613,8 +605,7 @@ schemaforge <command> [options]
 | `parse <paths>` | Validate `.schema` files and show diagnostics (`--print` for round-trip output) |
 | `apply <paths>` | Apply schemas to the backend (`--dry-run`, `--force`, `--with-policies`) |
 | `migrate <paths>` | Show migration plan (`--execute` to apply, `--schema` for a specific schema) |
-| `generate [desc]` | Generate schemas from natural language (`--batch`, `--provider`, `--model`) |
-| `serve` | Start HTTP server with dynamic routes (`--host`, `--port`, `--watch`) |
+| `serve` | Start HTTP server with dynamic routes (`--host`, `--port`, `--admin-password`) |
 | `login` | Authenticate against a running instance and cache a Bearer token (`--username`, `--password-stdin`, `--print-token`) |
 | `entity <verb>` | Call entity REST endpoints on a running instance: `list`, `get`, `create`, `replace`, `patch`, `delete`, `query` (see [`docs/entity-cli-reference.md`](docs/entity-cli-reference.md)) |
 | `inspect [schema]` | Show registered schemas and details (`--detail`, `--counts`) |
@@ -833,42 +824,6 @@ artifact-attestation trust root instead of public-good; `--instance
 staging` fetches Sigstore's staging environment (useful only for
 validating new tooling).
 
-## AI Agent
-
-The AI agent uses [acton-ai](https://crates.io/crates/acton-ai) to connect an LLM to SchemaForge through four custom tools:
-
-| Tool | Purpose |
-|------|---------|
-| `validate_schema` | Parse and validate DSL; returns structured errors for self-correction |
-| `list_schemas` | Show existing schemas as DSL for context |
-| `apply_schema` | Register schemas and execute migrations (supports dry-run) |
-| `generate_cedar` | Create Cedar authorization policy templates |
-
-The agent workflow is straightforward: the LLM generates DSL, calls `validate_schema`, reads any errors, fixes the DSL, and validates again. This self-correction loop is not custom retry logic -- it is the natural behavior of an LLM tool execution loop. The grammar is small enough that even 7B parameter local models produce valid schemas consistently.
-
-### Provider Configuration
-
-Configure AI providers in `acton-ai.toml`:
-
-```toml
-default_provider = "ollama"
-
-[providers.ollama]
-type = "ollama"
-model = "qwen2.5:7b"
-base_url = "http://localhost:11434/v1"
-timeout_secs = 120
-max_tokens = 4096
-temperature = 0.3
-
-[providers.cloud]
-type = "anthropic"
-model = "claude-sonnet-4-20250514"
-api_key_env = "ANTHROPIC_API_KEY"
-```
-
-Use `--provider` to select a provider at generation time, or let `auto` pick from the configuration.
-
 ## Programmatic Usage
 
 ### As a Library
@@ -1033,9 +988,7 @@ SchemaForge is under active development. All seven crates compile and pass 1123 
 
 **Why a custom DSL?** The grammar is small, git-trackable, and code-reviewable. Its simplicity gives LLMs a high success rate even with small local models. The parser and printer guarantee lossless round-trip conversion.
 
-**Why SurrealDB and PostgreSQL?** SurrealDB's native record links map directly to SchemaForge relations, and its embedded mode means no external process for development. PostgreSQL provides production-grade reliability and ecosystem compatibility. Both backends implement the same `SchemaBackend` and `EntityStore` traits — switching is a feature flag change.
-
-**Why acton-ai for the agent?** The tool execution loop is the self-correction loop. No custom retry logic, no bespoke error handling -- the LLM calls tools, reads results, and adapts. Multi-provider support (local and cloud models) comes free from the configuration.
+**Why SurrealDB and PostgreSQL?** SurrealDB's native record links map directly to SchemaForge relations. PostgreSQL provides production-grade reliability and ecosystem compatibility. Both backends implement the same `SchemaBackend` and `EntityStore` traits — switching is a feature flag change.
 
 **Why storage-agnostic traits?** The `SchemaBackend` and `EntityStore` traits use RPITIT (return position impl Trait in trait) for async methods without `async-trait`. Adding a new backend means implementing two traits -- everything else (parsing, validation, migration planning, query construction, route handling) stays the same.
 

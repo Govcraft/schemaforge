@@ -188,9 +188,7 @@ async fn connect(db_params: &DbParams) -> Result<ConnectedHandles, CliError> {
             })
         }
         #[allow(unreachable_patterns)]
-        other => Err(CliError::Config {
-            message: format!("backend '{}' is not enabled in this build", other.url()),
-        }),
+        other => Err(crate::config::backend_not_in_build(other)),
     }
 }
 

@@ -7,6 +7,43 @@ is pre-1.0; breaking changes bump the **minor** version per
 
 ## [Unreleased]
 
+### Fixed
+
+- `schemaforge init` now scaffolds a project that starts. `config.toml` selects
+  the database the binary was built for instead of always SurrealDB, and
+  includes the `[token]` section `serve` requires. Every template gets
+  `policies/role_ranks.toml` and a `.gitignore` covering the generated signing
+  key; `--force` leaves existing copies of both alone.
+- `apply`, `migrate`, and `serve` refuse a relation whose target schema is not
+  defined, before changing the database, and suggest the closest name. A typo
+  such as `owner: -> Persn` was previously stored on PostgreSQL and then failed
+  every later `apply` and `serve`. `parse` reports the same problem as a warning.
+- PostgreSQL databases already in that state now get an error explaining how to
+  recover.
+- `serve` listens on port 3000 when no port is configured, as documented. It
+  had been using 8080, which the CLI client does not dial by default.
+- `serve` warns when no user accounts exist and `--admin-password` was not given.
+- A database URL for a backend missing from the build fails at once with the
+  setting to change, instead of retrying for 14 seconds. The message no longer
+  includes credentials from the URL.
+- PostgreSQL and SQL Server builds refuse a SurrealDB `--db-url` (or
+  `SCHEMA_FORGE_DB_URL`). They previously ignored it and used the database in
+  `config.toml`.
+- Signing keys are generated from the platform's random source rather than
+  `/dev/urandom`, which does not exist on Windows.
+
+### Changed
+
+- The README no longer documents the removed `generate` command and AI agent,
+  or entity and OpenAPI URLs the server does not provide.
+
+### Upgrade notes
+
+- Deployments that set neither `[service] port`, `ACTON_SERVICE__PORT`, nor
+  `serve -p` move from port 8080 to 3000. Set the port explicitly to keep 8080.
+- A schema and the schemas it relates to must be applied together, or the
+  targets first. This was already required on PostgreSQL.
+
 ## [0.52.5] - 2026-10-13
 
 ### Fixed

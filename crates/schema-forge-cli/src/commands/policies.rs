@@ -88,7 +88,7 @@ async fn run_list(
         }
     }
 
-    output.success("Use 'schema-forge policies regenerate' to write policy files.");
+    output.success("Use 'schemaforge policies regenerate' to write policy files.");
     Ok(())
 }
 

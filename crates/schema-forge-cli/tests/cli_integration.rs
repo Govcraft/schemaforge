@@ -319,6 +319,28 @@ fn init_json_output() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn parse_warns_about_undefined_relation_target() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("task.schema");
+    fs::write(
+        &file,
+        "schema Task { owner: -> Persn }\nschema Person { name: text }",
+    )
+    .unwrap();
+
+    schema_forge()
+        .args(["parse", file.to_str().unwrap()])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("did you mean 'Person'?"));
+    schema_forge()
+        .args(["--format", "json", "parse", file.to_str().unwrap()])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("did you mean 'Person'?"));
+}
+
+#[test]
 fn parse_valid_schema_file() {
     let dir = TempDir::new().unwrap();
     let schema_path = dir.path().join("test.schema");

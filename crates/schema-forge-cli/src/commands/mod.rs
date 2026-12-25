@@ -21,6 +21,7 @@ pub mod parse;
 pub mod policies;
 #[cfg(feature = "server")]
 mod policy_preflight;
+mod relation_targets;
 #[cfg(feature = "server")]
 mod schema_update;
 #[cfg(feature = "server")]
