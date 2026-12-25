@@ -7,6 +7,8 @@ is pre-1.0; breaking changes bump the **minor** version per
 
 ## [Unreleased]
 
+## [0.53.0] - 2026-12-25
+
 ### Added
 
 - `schemaforge dev` runs a project locally and restarts it when a schema,
@@ -50,8 +52,8 @@ is pre-1.0; breaking changes bump the **minor** version per
 - PostgreSQL and SQL Server builds refuse a SurrealDB `--db-url` (or
   `SCHEMA_FORGE_DB_URL`). They previously ignored it and used the database in
   `config.toml`.
-- Signing keys are generated from the platform's random source rather than
-  `/dev/urandom`, which does not exist on Windows.
+- `schemaforge token init-key` works on Windows. It had been reading
+  `/dev/urandom`, which does not exist there.
 
 ### Changed
 

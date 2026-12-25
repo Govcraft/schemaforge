@@ -6839,7 +6839,7 @@ dependencies = [
 
 [[package]]
 name = "schema-forge-cli"
-version = "0.52.5"
+version = "0.53.0"
 dependencies = [
  "acton-service",
  "assert_cmd",
@@ -6956,7 +6956,7 @@ dependencies = [
 
 [[package]]
 name = "schema-forge-postgres"
-version = "0.18.1"
+version = "0.18.2"
 dependencies = [
  "arc-swap",
  "chrono",
