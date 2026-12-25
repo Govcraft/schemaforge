@@ -92,7 +92,12 @@ jobs:
         run: choco install protoc --no-progress --yes
       - name: Install Protocol Buffers compiler (macOS)
         if: runner.os == 'macOS'
-        run: brew install protobuf
+        # Homebrew compiles protobuf from source on Intel, which takes over half
+        # an hour. This installs the checksummed upstream binary, at the version
+        # fixed by the pinned commit.
+        uses: taiki-e/install-action@f7e5d7c961414b23f5b25b2da9294395d08513ad # v2
+        with:
+          tool: protoc
       - uses: ./.github/actions/rust-cache
         with:
           cache-key: postgres-${{ matrix.runner }}
