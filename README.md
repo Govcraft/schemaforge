@@ -96,7 +96,7 @@ Each `schemaforge` binary supports exactly one database. To try SchemaForge, cho
 
 | | Linux x86_64 | Linux ARM64 | macOS | Windows x86_64 |
 |---|---|---|---|---|
-| PostgreSQL | yes | yes | Apple silicon and Intel, after v0.52.5 | after v0.52.5 |
+| PostgreSQL | yes | yes | Apple silicon and Intel | yes |
 | SurrealDB | yes | yes | | |
 | Microsoft SQL Server | yes | | | yes |
 
