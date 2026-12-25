@@ -2,12 +2,12 @@
 //!
 //! Ignored by default: the first run downloads PostgreSQL, and PostgreSQL
 //! refuses to run as root.
-#![cfg(all(unix, feature = "postgres"))]
+#![cfg(feature = "postgres")]
 
 use std::fs;
 use std::net::TcpListener;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -28,7 +28,13 @@ impl Dev {
             .unwrap()
             .port();
         let log = project.join("dev.log");
-        let process = Command::new(env!("CARGO_BIN_EXE_schemaforge"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_schemaforge"));
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP);
+        }
+        let process = command
             .args(["dev", "--port", &port.to_string()])
             .args(["--admin-password", PASSWORD])
             .args(flags)
@@ -67,24 +73,49 @@ impl Dev {
 
     /// Stop as a terminal or process manager would, letting it clean up.
     fn stop(mut self) {
-        let signalled = Command::new("kill")
-            .args(["-TERM", &self.process.id().to_string()])
-            .status()
-            .unwrap();
-        assert!(signalled.success());
-        assert!(self.process.wait().unwrap().success(), "{}", self.log());
+        assert!(request_stop(self.process.id()));
+        let status = self.wait_for_exit().expect("dev did not stop");
+        assert!(status.success(), "{}", self.log());
+    }
+
+    fn wait_for_exit(&mut self) -> Option<ExitStatus> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            if let Some(status) = self.process.try_wait().unwrap() {
+                return Some(status);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        None
     }
 }
 
 impl Drop for Dev {
     fn drop(&mut self) {
-        // Only reached with a live process when an assertion failed.
-        let _ = Command::new("kill")
-            .args(["-TERM", &self.process.id().to_string()])
-            .stderr(Stdio::null())
-            .status();
-        let _ = self.process.wait();
+        // Only finds a live process when an assertion failed.
+        if self.process.try_wait().is_ok_and(|status| status.is_none()) {
+            request_stop(self.process.id());
+            if self.wait_for_exit().is_none() {
+                let _ = self.process.kill();
+            }
+        }
     }
+}
+
+#[cfg(unix)]
+fn request_stop(pid: u32) -> bool {
+    Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Ctrl+Break is the only console event that can target another process group.
+#[cfg(windows)]
+fn request_stop(pid: u32) -> bool {
+    use windows_sys::Win32::System::Console::{GenerateConsoleCtrlEvent, CTRL_BREAK_EVENT};
+    // SAFETY: takes plain integers. `pid` leads the group made in `Dev::start`.
+    unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid) != 0 }
 }
 
 async fn token(dev: &Dev) -> String {
@@ -166,7 +197,7 @@ async fn saved_changes_migrate_live_data_and_bad_saves_leave_the_server_running(
     create(&dev, &token, json!({ "title": "Ship it", "owner": "Ann" })).await;
 
     save(&project, "title: text required owner: txet");
-    dev.wait_for_log("schemas/task.schema has a mistake");
+    dev.wait_for_log("task.schema has a mistake");
     assert_eq!(entities(&dev, &token).await.len(), 1);
 
     // Dropping a field needs an answer, which nobody can give here.

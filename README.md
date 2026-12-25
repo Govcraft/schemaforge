@@ -92,14 +92,32 @@ project, define a schema, and serve it. If you only want to kick the tires, the
 
 ### Install the Prebuilt Binary
 
-Each release ships a single statically-linked `schemaforge` binary for Linux x86_64, built against exactly one database backend. Pick the flavor that matches your target database and run the matching one-liner:
+Each `schemaforge` binary supports exactly one database. To try SchemaForge, choose PostgreSQL: [`schemaforge dev`](#develop-locally) then needs no database of its own.
+
+| | Linux x86_64 | Linux ARM64 | macOS | Windows x86_64 |
+|---|---|---|---|---|
+| PostgreSQL | yes | yes | Apple silicon and Intel, after v0.52.5 | after v0.52.5 |
+| SurrealDB | yes | yes | | |
+| Microsoft SQL Server | yes | | | yes |
+
+#### Linux and macOS
 
 ```bash
-# PostgreSQL build
+# PostgreSQL build, for this machine
 TAG=$(curl -fsSL https://api.github.com/repos/Govcraft/schemaforge/releases/latest | grep '"tag_name"' | cut -d'"' -f4) && \
-  curl -fsSL "https://github.com/Govcraft/schemaforge/releases/download/${TAG}/schemaforge-${TAG}-x86_64-unknown-linux-gnu-postgres.tar.gz" \
+  case "$(uname -s)-$(uname -m)" in
+    Darwin-arm64)  TARGET=aarch64-apple-darwin ;;
+    Darwin-x86_64) TARGET=x86_64-apple-darwin ;;
+    Linux-aarch64) TARGET=aarch64-unknown-linux-gnu ;;
+    *)             TARGET=x86_64-unknown-linux-gnu ;;
+  esac && \
+  curl -fsSL "https://github.com/Govcraft/schemaforge/releases/download/${TAG}/schemaforge-${TAG}-${TARGET}-postgres.tar.gz" \
   | sudo tar -xz -C /usr/local/bin
 ```
+
+The macOS binaries are not notarized by Apple. Installing with `curl` as above avoids the warning macOS shows for files downloaded in a browser.
+
+The other databases, on Linux x86_64:
 
 ```bash
 # SurrealDB build
@@ -115,12 +133,25 @@ TAG=$(curl -fsSL https://api.github.com/repos/Govcraft/schemaforge/releases/late
   | sudo tar -xz -C /usr/local/bin
 ```
 
-For Windows with Microsoft SQL Server support, download
-`schemaforge-<version>-x86_64-pc-windows-msvc-mssql.zip`. The archive contains
-`schemaforge.exe` and its keyless Sigstore bundle,
-`schemaforge.exe.sigstore.json`.
-
 Each command downloads the latest release tarball, extracts the `schemaforge` binary into `/usr/local/bin`, and leaves it immediately runnable. To install somewhere on your `PATH` without `sudo`, swap `/usr/local/bin` for a user-writable directory such as `~/.local/bin`.
+
+#### Windows
+
+```powershell
+# PostgreSQL build. For SQL Server, replace "postgres" with "mssql".
+$tag = (Invoke-RestMethod https://api.github.com/repos/Govcraft/schemaforge/releases/latest).tag_name
+$dir = "$env:LOCALAPPDATA\Programs\schemaforge"
+Invoke-WebRequest "https://github.com/Govcraft/schemaforge/releases/download/$tag/schemaforge-$tag-x86_64-pc-windows-msvc-postgres.zip" -OutFile "$env:TEMP\schemaforge.zip"
+Expand-Archive "$env:TEMP\schemaforge.zip" $dir -Force
+[Environment]::SetEnvironmentVariable("Path", [Environment]::GetEnvironmentVariable("Path", "User") + ";$dir", "User")
+```
+
+Open a new terminal afterwards so it picks up the `PATH` change. The archive
+contains `schemaforge.exe` and its keyless Sigstore bundle,
+`schemaforge.exe.sigstore.json`. If Windows reports that `VCRUNTIME140.dll` is
+missing, install the [Microsoft Visual C++ Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe).
+
+#### Choosing a backend
 
 The backend is compiled in — there is no runtime flag to switch among PostgreSQL,
 SurrealDB, and Microsoft SQL Server. If you need multiple backends, download the

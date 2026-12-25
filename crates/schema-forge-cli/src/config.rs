@@ -591,12 +591,17 @@ fn read_token_file(path: &Path) -> Result<String, CliError> {
 }
 
 /// Path to the cached `login` token: `$XDG_STATE_HOME/schemaforge/token`,
-/// falling back to `~/.local/state/schemaforge/token`.
+/// falling back to `~/.local/state/schemaforge/token`, or to
+/// `%LOCALAPPDATA%\schemaforge\token` on Windows, which has no `HOME`.
 pub fn xdg_state_token_path() -> PathBuf {
     if let Ok(dir) = std::env::var("XDG_STATE_HOME") {
         if !dir.is_empty() {
             return PathBuf::from(dir).join("schemaforge").join("token");
         }
+    }
+    #[cfg(windows)]
+    if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(dir).join("schemaforge").join("token");
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
     PathBuf::from(home)

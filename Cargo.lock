@@ -6886,6 +6886,7 @@ dependencies = [
  "tokio-util",
  "toml 0.8.23",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
