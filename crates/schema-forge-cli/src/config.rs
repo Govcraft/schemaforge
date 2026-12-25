@@ -124,6 +124,10 @@ impl std::fmt::Display for DbParams {
     }
 }
 
+/// Port `serve` listens on when nothing configures one. Keep in step with
+/// [`DEFAULT_CLIENT_SERVER`].
+const DEFAULT_SERVICE_PORT: u16 = 3000;
+
 /// Load the canonical `Config<SchemaForgeConfig>` and apply CLI overrides.
 ///
 /// Resolution order, highest priority first:
@@ -147,8 +151,12 @@ pub fn load_svc_config(global: &GlobalOpts) -> Result<Config<SchemaForgeConfig>,
     };
     // acton-service defaults to all interfaces; SchemaForge defaults to loopback.
     // Preserve an explicitly configured unspecified address, including 0.0.0.0.
-    if !service_bind_is_configured(global.config.as_deref()) {
+    if !service_setting_is_configured(global.config.as_deref(), "service.bind") {
         svc.service.bind = std::net::Ipv4Addr::LOCALHOST.into();
+    }
+    // Its default port is 8080; `serve` documents 3000 and the CLI client dials it.
+    if !service_setting_is_configured(global.config.as_deref(), "service.port") {
+        svc.service.port = DEFAULT_SERVICE_PORT;
     }
     apply_cli_overrides(&mut svc, global)?;
     Ok(svc)
@@ -193,10 +201,12 @@ fn service_config_paths(explicit: Option<&Path>) -> Vec<PathBuf> {
     paths
 }
 
+/// Whether `key` (e.g. `service.port`) is set explicitly.
+///
 /// Inspect the framework's actual providers, without its default values.
 /// Env handles case-insensitive names and structured ACTON_SERVICE dictionaries.
 /// The framework has already validated and loaded the complete configuration.
-fn service_bind_is_configured(explicit: Option<&Path>) -> bool {
+fn service_setting_is_configured(explicit: Option<&Path>, key: &str) -> bool {
     let mut configured = Figment::new();
     for path in service_config_paths(explicit).iter().rev() {
         if path.exists() {
@@ -214,7 +224,7 @@ fn service_bind_is_configured(explicit: Option<&Path>) -> bool {
                 .filter(|key| key.as_str().contains("__"))
                 .split("__"),
         )
-        .contains("service.bind")
+        .contains(key)
 }
 
 fn load_svc_config_from_path(path: &Path) -> Result<Config<SchemaForgeConfig>, CliError> {
@@ -242,7 +252,7 @@ fn apply_cli_overrides(
         if is_postgres_url(cli_url) || is_mssql_connection_string(cli_url) {
             apply_cli_database_url(svc, cli_url);
         } else {
-            apply_cli_surrealdb_url(svc, cli_url);
+            apply_cli_surrealdb_url(svc, cli_url)?;
         }
     }
 
@@ -270,7 +280,7 @@ fn apply_cli_database_url(svc: &mut Config<SchemaForgeConfig>, url: &str) {
 }
 
 #[cfg(feature = "surrealdb")]
-fn apply_cli_surrealdb_url(svc: &mut Config<SchemaForgeConfig>, url: &str) {
+fn apply_cli_surrealdb_url(svc: &mut Config<SchemaForgeConfig>, url: &str) -> Result<(), CliError> {
     match svc.surrealdb.as_mut() {
         Some(s) => s.url = url.to_string(),
         None => {
@@ -281,15 +291,21 @@ fn apply_cli_surrealdb_url(svc: &mut Config<SchemaForgeConfig>, url: &str) {
         }
     }
     svc.database = None;
+    Ok(())
 }
 
 #[cfg(not(feature = "surrealdb"))]
-fn apply_cli_surrealdb_url(_svc: &mut Config<SchemaForgeConfig>, url: &str) {
-    // Reaching this branch means the user passed a non-postgres `--db-url`
-    // to a binary built without SurrealDB support. Leave svc unchanged;
-    // resolve_db_params will surface an error with the offending URL when
-    // it inspects what's actually configured.
-    let _ = url;
+fn apply_cli_surrealdb_url(
+    _svc: &mut Config<SchemaForgeConfig>,
+    url: &str,
+) -> Result<(), CliError> {
+    // Ignoring the flag would silently use whichever database config.toml names.
+    Err(backend_not_in_build(&DbParams::Surrealdb(
+        SurrealDbParams {
+            url: url.to_string(),
+            ..default_dev_surrealdb_params()
+        },
+    )))
 }
 
 #[cfg(feature = "surrealdb")]
@@ -398,6 +414,31 @@ fn default_dev_surrealdb_params() -> SurrealDbParams {
         database: DEFAULT_SURREALDB_DATABASE.to_string(),
         username: None,
         password: None,
+    }
+}
+
+/// Error for a database URL this single-backend binary cannot serve.
+pub fn backend_not_in_build(params: &DbParams) -> CliError {
+    let wanted = match params {
+        DbParams::Surrealdb(_) => "SurrealDB",
+        DbParams::Postgres(_) => "PostgreSQL",
+        DbParams::Mssql(_) => "Microsoft SQL Server",
+    };
+    let hint = if cfg!(feature = "surrealdb") {
+        "This build supports SurrealDB: set [surrealdb] url = \"ws://...\""
+    } else if cfg!(feature = "postgres") {
+        "This build supports PostgreSQL: set [database] url = \"postgres://...\""
+    } else if cfg!(feature = "mssql") {
+        "This build supports Microsoft SQL Server: set [database] url = \"Server=...\""
+    } else {
+        "This build includes no database backend"
+    };
+    CliError::Config {
+        message: format!(
+            "'{}' is a {wanted} database, which this schemaforge build does not include. \
+             {hint} in config.toml or pass --db-url, or install the release for {wanted}.",
+            params.redacted_url()
+        ),
     }
 }
 
@@ -687,6 +728,25 @@ mod tests {
         let config = load_svc_config(&global).unwrap();
         assert_eq!(config.service.port, 8080);
         assert_eq!(config.service.bind, std::net::Ipv4Addr::UNSPECIFIED);
+        std::fs::write(&path, "[service]\nbind = \"0.0.0.0\"\n").unwrap();
+        let config = load_svc_config(&global).unwrap();
+        assert_eq!(config.service.port, DEFAULT_SERVICE_PORT);
+        assert!(DEFAULT_CLIENT_SERVER.ends_with(&format!(":{DEFAULT_SERVICE_PORT}")));
+    }
+
+    #[cfg(not(feature = "surrealdb"))]
+    #[test]
+    fn surrealdb_url_flag_is_refused_rather_than_ignored() {
+        let mut svc: Config<SchemaForgeConfig> = Config::default();
+        let global = GlobalOpts {
+            db_url: Some("ws://user:hunter2@db.example:8000".into()),
+            ..empty_global()
+        };
+        let error = apply_cli_overrides(&mut svc, &global)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("SurrealDB"), "{error}");
+        assert!(!error.contains("hunter2"), "{error}");
     }
 
     #[test]

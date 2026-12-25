@@ -112,6 +112,23 @@ pub async fn run(
         }
     }
 
+    // Only a warning: this command is offline, so the target may already be
+    // registered in the database. `apply` and `serve` can tell, and refuse it.
+    let mut relation_warnings = Vec::new();
+    if !had_errors {
+        let mut known = super::relation_targets::system_schema_names();
+        known.extend(all_schemas.iter().map(|schema| schema.name.to_string()));
+        relation_warnings = super::relation_targets::find_missing(&all_schemas, &known)
+            .iter()
+            .map(|missing| format!("{missing} in the parsed files"))
+            .collect();
+        if output.mode != OutputMode::Json {
+            for warning in &relation_warnings {
+                output.warn(warning);
+            }
+        }
+    }
+
     // Summary
     match output.mode {
         OutputMode::Human => {
@@ -132,6 +149,7 @@ pub async fn run(
                 "files": files.len(),
                 "schemas": total_schemas,
                 "errors": total_errors,
+                "warnings": relation_warnings,
                 "results": all_file_results,
             });
             output.print_json(&summary);

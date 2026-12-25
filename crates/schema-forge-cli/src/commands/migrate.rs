@@ -124,7 +124,7 @@ pub(super) async fn migrate_on_backend(
             }
             println!("Total: {total_steps} steps across {schemas_affected} schemas.");
             if !args.execute {
-                println!("To apply: schema-forge migrate --execute");
+                println!("To apply: schemaforge migrate --execute");
             }
         }
         OutputMode::Json => {

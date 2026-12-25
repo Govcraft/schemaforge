@@ -172,6 +172,7 @@ pub async fn run(
     let mut registry = init_data.registry;
     let proposed_schemas =
         super::schema_update::merge_schema_definitions(registry.values().cloned(), &schemas);
+    super::schema_update::validate_relation_targets(&proposed_schemas, &schemas)?;
     super::schema_update::validate_tenant_hierarchy(&proposed_schemas)?;
     let proposed_tenants = schema_forge_backend::tenant::TenantConfig::from_schemas(
         &proposed_schemas,
@@ -369,6 +370,17 @@ pub async fn run(
         builder.build().await.map_err(|e| CliError::Server {
             message: format!("failed to build SchemaForgeExtension: {e}"),
         })?;
+    } else if auth_store
+        .list_users()
+        .await
+        .map_err(CliError::Backend)?
+        .is_empty()
+    {
+        output.warn(
+            "No user accounts exist, so nobody can sign in. Restart with \
+             --admin-password <password> (or set FORGE_ADMIN_PASSWORD) to create \
+             the first administrator.",
+        );
     }
 
     // Configure acton-service before building routes so we can read the token
@@ -784,6 +796,8 @@ async fn connect_with_retries(
                 }
                 return Ok(connected);
             }
+            // Retrying cannot fix a configuration mistake.
+            Err(e @ CliError::Config { .. }) => return Err(e),
             Err(e) => {
                 last_err = Some(e);
                 if attempt < MAX_CONNECT_RETRIES {
@@ -926,9 +940,7 @@ async fn connect_once(
             })
         }
         #[allow(unreachable_patterns)]
-        other => Err(CliError::Config {
-            message: format!("backend '{}' is not enabled in this build", other.url()),
-        }),
+        other => Err(crate::config::backend_not_in_build(other)),
     }
 }
 

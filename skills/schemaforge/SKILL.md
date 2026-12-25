@@ -161,6 +161,8 @@ schema-forge init my-project -f            # force overwrite existing dir
 
 Templates: `full` (default), `minimal`, `api-only`.
 
+Every template writes a `config.toml` for the database this binary was built for (including the `[token]` section `serve` requires), `policies/role_ranks.toml`, and a `.gitignore` covering the generated signing key.
+
 #### `schema-forge parse [PATHS...]`
 
 Parse and validate `.schema` files without applying to a database.
@@ -176,6 +178,8 @@ schema-forge parse --format json       # JSON output for tooling
 #### `schema-forge apply [PATHS...]`
 
 Parse schemas and apply to a running database backend. Computes diffs against stored metadata and runs migrations.
+
+A relation whose target schema is neither registered nor in the applied files is refused before anything is written. `parse` only warns about it, because it cannot see the database.
 
 ```
 schema-forge apply                              # apply schemas/ to default backend

@@ -234,7 +234,7 @@ impl PgBackend {
                         r#"DO $forge_fk$
                     BEGIN
                       IF {finalizing} AND to_regclass('"{target}"') IS NULL THEN
-                        RAISE EXCEPTION 'relation target {target} for {table}.{column} does not exist';
+                        RAISE EXCEPTION 'relation target {target} for {table}.{column} does not exist' USING ERRCODE = 'undefined_table';
                       END IF;
                       IF to_regclass('"{table}"') IS NOT NULL AND to_regclass('"{target}"') IS NOT NULL
                          AND EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('"{table}"') AND attname = '{column}' AND NOT attisdropped)
@@ -250,9 +250,20 @@ impl PgBackend {
                       END IF;
                     END $forge_fk$;"#
                     );
-                    sqlx::query(&statement).execute(&mut *connection).await.map_err(|error| BackendError::MigrationFailed {
-                        step: format!("ensure relation constraint {table}.{column} -> {target}"),
-                        reason: format!("{error}; repair orphaned relation values before retrying the migration"),
+                    sqlx::query(&statement).execute(&mut *connection).await.map_err(|error| {
+                        let target_missing = error
+                            .as_database_error()
+                            .and_then(|database| database.code())
+                            .is_some_and(|code| code == "42P01");
+                        let remedy = if target_missing {
+                            format!("the stored schema '{table}' needs a schema named '{target}': either apply one, or correct '{table}.{column}' in your schema files and run `schemaforge apply --force` (built-in schemas such as User are created when `schemaforge serve` starts)")
+                        } else {
+                            "repair orphaned relation values before retrying the migration".to_string()
+                        };
+                        BackendError::MigrationFailed {
+                            step: format!("ensure relation constraint {table}.{column} -> {target}"),
+                            reason: format!("{error}; {remedy}"),
+                        }
                     })?;
                 }
             }
