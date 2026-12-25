@@ -110,7 +110,7 @@ pub struct DevPostgres {
     ephemeral: bool,
     in_memory: bool,
     /// Held for our lifetime so a later run can tell this directory is in use.
-    _lock: File,
+    lock: Option<File>,
 }
 
 impl DevPostgres {
@@ -148,7 +148,7 @@ impl DevPostgres {
             port: 0,
             ephemeral,
             in_memory,
-            _lock: lock,
+            lock: Some(lock),
         };
         // From here on, Drop cleans up after any failure.
         if !ephemeral {
@@ -230,10 +230,8 @@ impl DevPostgres {
             startup_error(&format!("could not run {}: {error}", self.bin.display()))
         })?;
         if !result.status.success() {
-            return Err(startup_error(&format!(
-                "could not create a database: {}",
-                String::from_utf8_lossy(&result.stderr).trim()
-            )));
+            let reason = String::from_utf8_lossy(&result.stderr);
+            return Err(startup_error(reason.trim()));
         }
         let conf = staging.join("postgresql.conf");
         fs::OpenOptions::new()
@@ -242,7 +240,7 @@ impl DevPostgres {
             .and_then(|mut file| writeln!(file, "\ninclude = '{SETTINGS_FILE}'"))
             .map_err(|source| CliError::Io { path: conf, source })?;
         let data = self.data_dir();
-        fs::rename(&staging, &data).map_err(|source| CliError::Io { path: data, source })
+        rename(&staging, &data).map_err(|source| CliError::Io { path: data, source })
     }
 
     fn settings(&self) -> String {
@@ -297,7 +295,12 @@ impl DevPostgres {
 
     fn tool(&self, name: &str) -> Command {
         let mut command = Command::new(tool_path(&self.bin, name));
-        command.env_remove("PGDATA").stdin(Stdio::null());
+        command
+            .env_remove("PGDATA")
+            // macOS refuses to start a server that finds no locale here, and
+            // we quote the server's messages, so keep them in one language.
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null());
         command
     }
 
@@ -310,12 +313,20 @@ impl Drop for DevPostgres {
     fn drop(&mut self) {
         self.stop();
         if self.ephemeral {
+            // Windows cannot delete a file that is still open.
+            self.lock = None;
             remove_dir(&self.root);
         }
     }
 }
 
 fn startup_error(detail: &str) -> CliError {
+    let detail = if cfg!(windows) && detail.trim().is_empty() {
+        "PostgreSQL exited without a message. It needs the Microsoft Visual C++ \
+         Redistributable (x64); install it from https://aka.ms/vs/17/release/vc_redist.x64.exe"
+    } else {
+        detail
+    };
     CliError::Other(format!(
         "the development database did not start: {detail}\n\
          To use another PostgreSQL, pass --db-url for a running server, or \
@@ -345,6 +356,25 @@ fn remove_dir(path: &Path) {
             return;
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Rename a directory of new files. On Windows a virus scanner may hold some of
+/// them open for a moment, which refuses the rename until it has finished.
+fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut retries = if cfg!(windows) { 40 } else { 0 };
+    loop {
+        match fs::rename(from, to) {
+            Err(error)
+                if retries > 0
+                    && error.kind() == std::io::ErrorKind::PermissionDenied
+                    && !to.exists() =>
+            {
+                retries -= 1;
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            finished => return finished,
+        }
     }
 }
 
@@ -527,7 +557,7 @@ async fn installed_or_downloaded(output: &OutputContext) -> Result<PathBuf, CliE
     })
     .await
     .map_err(|error| startup_error(&error.to_string()))?
-    .and_then(|()| fs::rename(staging.join(&name), &install));
+    .and_then(|()| rename(&staging.join(&name), &install));
     remove_dir(&staging);
     // A concurrent run may have installed the same files first.
     if let (Err(source), Err(_)) = (unpacked, check_bin_dir(&bin)) {

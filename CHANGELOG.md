@@ -19,9 +19,17 @@ is pre-1.0; breaking changes bump the **minor** version per
   port, in memory where the platform allows. `--keep` keeps the data between
   runs, `--db-url` uses another database, and `--postgres-bin` uses an installed
   PostgreSQL. A database on another machine needs `--allow-remote-database`.
+- Releases include PostgreSQL builds for macOS (Apple silicon and Intel) and
+  Windows, and CI runs `schemaforge dev` on each.
 
 ### Fixed
 
+- On Windows, `schemaforge login` caches its token in
+  `%LOCALAPPDATA%\schemaforge`. It had been writing it under the current
+  directory, where it could be committed by accident. Delete any `.local`
+  directory it left in a project, and sign in again.
+- `schemaforge sign --ed25519-generate` works on Windows, where it had been
+  crashing.
 - `schemaforge init` now scaffolds a project that starts. `config.toml` selects
   the database the binary was built for instead of always SurrealDB, and
   includes the `[token]` section `serve` requires. Every template gets

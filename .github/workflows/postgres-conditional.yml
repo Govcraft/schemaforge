@@ -65,6 +65,53 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo clippy --locked -p schema-forge-postgres -p schema-forge-acton -p schema-forge-cli --no-default-features --features "$CARGO_FEATURES" --all-targets -- -D warnings
 
+  # The PostgreSQL that `schemaforge dev` manages differs on each platform, so
+  # exercise it wherever release.yml publishes a PostgreSQL build.
+  desktop:
+    name: PostgreSQL CLI on ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            runner: windows-2025
+          - name: macOS (Apple silicon)
+            runner: macos-15
+          - name: macOS (Intel)
+            runner: macos-15-intel
+    env:
+      CARGO_FEATURES: postgres,oauth,sse
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - name: Install Protocol Buffers compiler (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: choco install protoc --no-progress --yes
+      - name: Install Protocol Buffers compiler (macOS)
+        if: runner.os == 'macOS'
+        # Homebrew compiles protobuf from source on Intel, which takes over half
+        # an hour. This installs the checksummed upstream binary, at the version
+        # fixed by the pinned commit.
+        uses: taiki-e/install-action@f7e5d7c961414b23f5b25b2da9294395d08513ad # v2
+        with:
+          tool: protoc
+      - uses: ./.github/actions/rust-cache
+        with:
+          cache-key: postgres-${{ matrix.runner }}
+      - uses: taiki-e/install-action@f7e5d7c961414b23f5b25b2da9294395d08513ad # v2
+        with:
+          tool: cargo-nextest@0.9.146
+      - name: Test the CLI
+        shell: bash
+        run: cargo nextest run --locked -p schema-forge-cli --no-default-features --features "$CARGO_FEATURES" --no-fail-fast
+      - name: Run schemaforge dev with its own PostgreSQL
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: cargo nextest run --locked -p schema-forge-cli --no-default-features --features "$CARGO_FEATURES" --run-ignored only -E 'binary(dev_postgres)' --no-fail-fast
+
   extensions-disabled:
     name: PostgreSQL extensions remain opt-in
     runs-on: ubuntu-24.04

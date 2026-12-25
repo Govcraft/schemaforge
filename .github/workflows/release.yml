@@ -64,6 +64,21 @@ jobs:
             runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             archive: tar.gz
+          - backend: postgres
+            suffix: postgres
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            archive: zip
+          - backend: postgres
+            suffix: postgres
+            runner: macos-15
+            target: aarch64-apple-darwin
+            archive: tar.gz
+          - backend: postgres
+            suffix: postgres
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+            archive: tar.gz
 
     env:
       TAG_NAME: ${{ github.ref_name }}
@@ -82,6 +97,15 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: choco install protoc --no-progress --yes
+
+      - name: Install macOS system build dependencies
+        if: runner.os == 'macOS'
+        # Homebrew compiles protobuf from source on Intel, which takes over half
+        # an hour. This installs the checksummed upstream binary, at the version
+        # fixed by the pinned commit.
+        uses: taiki-e/install-action@f7e5d7c961414b23f5b25b2da9294395d08513ad # v2
+        with:
+          tool: protoc
 
       - name: Verify Rust toolchain
         run: rustc --version && cargo --version
@@ -127,7 +151,12 @@ jobs:
             --certificate-identity-regexp '^https://github\.com/Govcraft/schemaforge-console/\.github/workflows/release\.yml@' \
             SHA256SUMS
           # Tie the verified manifest to the actual tarball bytes, then extract.
-          sha256sum -c SHA256SUMS
+          # macOS has `shasum` rather than GNU `sha256sum`.
+          if command -v sha256sum >/dev/null; then
+            sha256sum -c SHA256SUMS
+          else
+            shasum -a 256 -c SHA256SUMS
+          fi
           mkdir -p console-dist
           tar -xzf console-dist-*.tar.gz -C console-dist
 

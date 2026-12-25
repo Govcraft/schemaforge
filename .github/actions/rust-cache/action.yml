@@ -19,7 +19,9 @@ runs:
   steps:
     - name: Keep only the pinned compiler on disposable runners
       shell: bash
-      run: python scripts/ci/normalize_toolchains.py
+      run: |
+        # macOS runners provide only `python3`.
+        "$(command -v python || command -v python3)" scripts/ci/normalize_toolchains.py
     - name: Restore component dependencies
       id: cache
       uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2

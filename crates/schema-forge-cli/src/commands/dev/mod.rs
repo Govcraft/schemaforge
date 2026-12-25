@@ -132,7 +132,23 @@ async fn stop_requested() -> Result<(), CliError> {
             _ = hangup.recv() => Ok(()),
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows;
+        let mut interrupt = windows::ctrl_c().map_err(failed)?;
+        let mut terminate = windows::ctrl_break().map_err(failed)?;
+        // Sent when the console window closes, and at sign-out.
+        let mut close = windows::ctrl_close().map_err(failed)?;
+        let mut shutdown = windows::ctrl_shutdown().map_err(failed)?;
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+            _ = close.recv() => {}
+            _ = shutdown.recv() => {}
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
     tokio::signal::ctrl_c().await.map_err(failed)
 }
 

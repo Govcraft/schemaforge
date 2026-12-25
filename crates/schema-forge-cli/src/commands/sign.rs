@@ -185,7 +185,7 @@ fn build_signer(args: &SignArgs, output: &OutputContext) -> Result<CliSigner, Cl
                 })?;
             }
         }
-        let signer = Ed25519Signer::from_seed_bytes(&seed_from_os_rng());
+        let signer = Ed25519Signer::from_seed_bytes(&seed_from_os_rng()?);
         signer.write_keypair(path)?;
         output.status(&format!("generated keypair at {}", path.display()));
         return Ok(CliSigner::Ed25519(Box::new(signer)));
@@ -213,20 +213,13 @@ fn build_signer(args: &SignArgs, output: &OutputContext) -> Result<CliSigner, Cl
 
 /// Reads 32 bytes from the OS RNG. ed25519-dalek 2.x couples its
 /// `rand_core` feature to an older `RngCore` ABI that has churn we
-/// don't want to track; pulling raw bytes from `getrandom` (which
-/// dalek already depends on transitively via `tempfile`'s feature)
-/// avoids the version bind.
-fn seed_from_os_rng() -> [u8; 32] {
-    use std::io::Read;
+/// don't want to track; pulling raw bytes from `getrandom` avoids the
+/// version bind and works on every platform we release for.
+fn seed_from_os_rng() -> Result<[u8; 32], CliError> {
     let mut buf = [0u8; 32];
-    // /dev/urandom is the canonical entropy source on Linux. On
-    // non-Linux Unix and macOS it exists too. Windows isn't a target
-    // platform for production SchemaForge builds today (the FIPS
-    // requirements mean Linux + AWS-LC), so the simple read is fine.
-    let mut f = std::fs::File::open("/dev/urandom").expect("open /dev/urandom");
-    f.read_exact(&mut buf)
-        .expect("read 32 bytes from /dev/urandom");
-    buf
+    getrandom::fill(&mut buf)
+        .map_err(|error| CliError::Other(format!("could not generate a signing key: {error}")))?;
+    Ok(buf)
 }
 
 /// Scheme-aware advice for `--print-pubkey`. Operators copy the
