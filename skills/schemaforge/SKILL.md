@@ -201,6 +201,19 @@ schema-forge migrate --schema Contact       # plan for a specific schema only
 schema-forge migrate --execute --force      # skip destructive change confirmation
 ```
 
+#### `schemaforge dev`
+
+Run a project locally and restart it when a schema, policy, or `config.toml` is saved. Prefer it to `serve` during development.
+
+```bash
+schemaforge dev                              # PostgreSQL build: private in-memory database, no setup
+schemaforge dev --keep                       # keep that database in .schemaforge/dev between runs
+schemaforge dev --db-url postgres://...      # use another database (loopback only, unless --allow-remote-database)
+schemaforge dev --admin-password <password>  # default: generated once per project, printed at start
+```
+
+A save that does not validate leaves the last working version running. A save that deletes data waits for `y`; without a terminal, pass `--allow-destructive-migrations`. PostgreSQL refuses to run as root: use a normal user or `--db-url`.
+
 #### `schema-forge serve`
 
 Start the HTTP server with the SchemaForge extension via acton-service.
@@ -211,7 +224,6 @@ schema-forge serve -H 0.0.0.0 -p 8080                     # custom host/port
 schema-forge serve --db-url postgres://user:pass@host/db   # PostgreSQL backend
 schema-forge serve --db-url ws://localhost:8000             # SurrealDB backend
 schema-forge serve --schemas src/schemas/                   # custom schema directory
-schema-forge serve --watch                                  # hot-reload (not yet implemented)
 schema-forge serve --log-level debug                        # log level override
 schema-forge serve --admin-user admin --admin-password secret  # bootstrap admin credentials
 ```

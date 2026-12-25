@@ -75,14 +75,25 @@ pub async fn run(
     };
 
     for schema in &schemas {
-        schema_forge_acton::webhook::validate_schema_webhooks(
+        match schema_forge_acton::webhook::validate_schema_webhooks(
             schema,
             &svc_config.custom.schema_forge.webhooks,
         )
         .await
-        .map_err(|error| CliError::Config {
-            message: format!("invalid webhook on {}: {error}", schema.name),
-        })?;
+        {
+            Ok(()) => {}
+            // Deliveries resolve the address again, so nothing is bypassed.
+            Err(error @ schema_forge_acton::webhook::WebhookUrlError::Resolution)
+                if args.supervised =>
+            {
+                output.warn(&format!("webhook on {}: {error}", schema.name));
+            }
+            Err(error) => {
+                return Err(CliError::Config {
+                    message: format!("invalid webhook on {}: {error}", schema.name),
+                });
+            }
+        }
     }
 
     // 4. Connect to database (try remote, fail explicitly for production)
@@ -336,7 +347,7 @@ pub async fn run(
 
     // 6. Warn about --watch
     if args.watch {
-        output.warn("--watch is not yet implemented; schemas will not auto-reload.");
+        output.warn("--watch does nothing; run `schemaforge dev` to reload when files change.");
     }
 
     // 7. Bootstrap the initial admin user, if requested. The
@@ -648,6 +659,11 @@ pub async fn run(
         .with_actor::<schema_forge_acton::ExportRateLimiter>()
         .with_actor::<schema_forge_acton::InvitationCleanupActor>()
         .with_routes(routes);
+    let builder = if args.supervised {
+        builder.with_shutdown(stdin_closed())
+    } else {
+        builder
+    };
     let service = if use_revocation {
         builder.with_token_revocation(token_revocation).build()
     } else {
@@ -769,6 +785,12 @@ pub async fn run(
 
     output.success("Server shut down gracefully.");
     Ok(())
+}
+
+/// Resolve when the supervising process closes our standard input, which the
+/// operating system also does if that process is killed.
+async fn stdin_closed() {
+    let _ = tokio::io::copy(&mut tokio::io::stdin(), &mut tokio::io::sink()).await;
 }
 
 /// Connect to database with exponential backoff retries.
@@ -1235,7 +1257,7 @@ fn wrap_health_with_schema_forge_version(
 ///
 /// An explicitly-named missing directory is still returned so the caller can
 /// warn the operator; `load_custom_policies` already treats it as empty.
-fn resolve_custom_policies_dir(
+pub(super) fn resolve_custom_policies_dir(
     cli_dir: Option<&Path>,
     config_dir: Option<&Path>,
 ) -> Option<PathBuf> {

@@ -42,13 +42,14 @@ pub async fn run(
             println!("Next steps:");
             println!("  cd {}", args.name);
             println!();
-            println!("  Start a database, or point config.toml at one you already run:");
-            println!("    {}", database.start_hint());
+            if database != ScaffoldDatabase::Postgres {
+                println!("  Start a database, or point config.toml at one you already run:");
+                println!("    {}", database.start_hint());
+                println!();
+            }
+            println!("  schemaforge dev    Run it, and reload when you save a file");
             println!();
-            println!("  schemaforge parse                              Validate schemas");
-            println!("  schemaforge serve --admin-password <password>  Start the server");
-            println!();
-            println!("  Then sign in as 'admin' at the address it prints.");
+            println!("It prints an address and an administrator password to sign in with.");
         }
         OutputMode::Json => {
             let json = serde_json::json!({
@@ -69,6 +70,18 @@ pub async fn run(
     }
 
     Ok(())
+}
+
+/// Scaffold a minimal project in the current, empty directory, named after it.
+#[cfg(feature = "server")]
+pub(super) fn scaffold_current_dir() -> Result<(), CliError> {
+    let here = Path::new(".");
+    let name = std::path::absolute(here)
+        .ok()
+        .and_then(|path| path.file_name().map(|name| name.to_string_lossy().into()))
+        .unwrap_or_else(|| "SchemaForge".to_string());
+    create_project_structure(here, Template::Minimal)?;
+    create_config_file(here, &name, ScaffoldDatabase::for_build())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
