@@ -28,6 +28,8 @@ is pre-1.0; breaking changes bump the **minor** version per
   `%LOCALAPPDATA%\schemaforge`. It had been writing it under the current
   directory, where it could be committed by accident. Delete any `.local`
   directory it left in a project, and sign in again.
+- `schemaforge sign --ed25519-generate` works on Windows, where it had been
+  crashing.
 - `schemaforge init` now scaffolds a project that starts. `config.toml` selects
   the database the binary was built for instead of always SurrealDB, and
   includes the `[token]` section `serve` requires. Every template gets
