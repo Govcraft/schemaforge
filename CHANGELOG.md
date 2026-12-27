@@ -7,7 +7,7 @@ is pre-1.0; breaking changes bump the **minor** version per
 
 ## [Unreleased]
 
-## [0.53.0] - 2026-12-25
+## [0.53.0] - 2026-12-27
 
 ### Added
 
