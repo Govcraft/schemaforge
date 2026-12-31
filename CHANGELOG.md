@@ -22,6 +22,9 @@ is pre-1.0; breaking changes bump the **minor** version per
   configuration, webhooks, hooks, file fields, the tenant hierarchy, or built-in
   schemas still restart the server, as do edits to several schemas at once on
   SurrealDB and SQL Server.
+- Release builds include console v0.2.0. While `schemaforge dev` runs, an open
+  console page follows saved schemas without a reload and keeps focus and unsaved
+  input. The console also fits phone-width screens.
 - Schema mistakes are easier to fix, for people and language models. One run
   reports every independent mistake in every file, instead of the first in each
   schema, and a mistake no longer causes false errors after it. Common slips

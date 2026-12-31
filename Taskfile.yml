@@ -22,7 +22,7 @@ vars:
   SITE_DEV_PORT: 5173
   # Release config for the embedded ops console (read by the `demo` task when
   # the CONSOLE env var is set — see below).
-  CONSOLE_VERSION: v0.1.0
+  CONSOLE_VERSION: v0.2.0
   CONSOLE_REPO: Govcraft/schemaforge-console
   CONSOLE_IDENTITY: '^https://github\.com/Govcraft/schemaforge-console/\.github/workflows/release\.yml@'
 
