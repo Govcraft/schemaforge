@@ -36,7 +36,9 @@ pub mod printer;
 pub mod token;
 
 pub use error::{DslError, Span};
-pub use parser::parse;
+pub use parser::{
+    line_col_at, parse, FIELD_ANNOTATIONS, MODIFIERS, SCHEMA_ANNOTATIONS, TYPE_NAMES,
+};
 pub use printer::{print, print_all};
 
 mod warnings;

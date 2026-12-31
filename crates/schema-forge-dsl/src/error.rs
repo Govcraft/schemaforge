@@ -75,7 +75,18 @@ pub enum DslError {
     InvalidIntegerRange { min: i64, max: i64, span: Span },
 
     /// An unknown annotation name was encountered.
-    UnknownAnnotation { name: String, span: Span },
+    UnknownAnnotation {
+        name: String,
+        span: Span,
+        /// Whether it was written on a field rather than on a schema.
+        on_field: bool,
+    },
+
+    /// A field's type is not one the language has.
+    UnknownType { name: String, span: Span },
+
+    /// A word after a field's type is not a modifier.
+    UnknownModifier { name: String, span: Span },
 
     /// An `@widget("...")` annotation used a value that is not in the
     /// canonical widget vocabulary.
@@ -254,6 +265,54 @@ pub enum DslError {
     },
 }
 
+impl DslError {
+    /// Where in the source the mistake is, or `None` at the end of the input.
+    pub fn span(&self) -> Option<&Span> {
+        match self {
+            Self::UnexpectedEndOfInput { .. } => None,
+            Self::InvalidToken { span, .. }
+            | Self::UnexpectedToken { span, .. }
+            | Self::InvalidSchemaName { span, .. }
+            | Self::InvalidFieldName { span, .. }
+            | Self::DuplicateFieldName { span, .. }
+            | Self::DuplicateAnnotation { span, .. }
+            | Self::EmptySchema { span, .. }
+            | Self::InvalidIntegerLiteral { span, .. }
+            | Self::InvalidFloatLiteral { span, .. }
+            | Self::CoreSchemaError { span, .. }
+            | Self::EmptyEnumVariants { span, .. }
+            | Self::DuplicateEnumVariant { span, .. }
+            | Self::InvalidIntegerRange { span, .. }
+            | Self::UnknownAnnotation { span, .. }
+            | Self::UnknownType { span, .. }
+            | Self::UnknownModifier { span, .. }
+            | Self::UnknownWidgetType { span, .. }
+            | Self::UnknownFormatType { span, .. }
+            | Self::EnumColorsOnNonEnum { span, .. }
+            | Self::EmptyEnumColors { span, .. }
+            | Self::UnknownEnumColorsVariant { span, .. }
+            | Self::DuplicateEnumColorsVariant { span, .. }
+            | Self::UnknownEnumColor { span, .. }
+            | Self::UnknownListHint { span, .. }
+            | Self::MultiplePrimaryListHints { span, .. }
+            | Self::InvalidFileParam { span, .. }
+            | Self::MapKeyNotString { span, .. }
+            | Self::InvalidSizeLiteral { span, .. }
+            | Self::UniqueOnUnsupportedType { span, .. }
+            | Self::InvalidCelExpression { span, .. }
+            | Self::RuleTypeError { span, .. }
+            | Self::CrossEntityReadNotAllowedInRole { span, .. }
+            | Self::CrossEntityReadUnknownRelation { span, .. }
+            | Self::CrossEntityReadToMany { span, .. }
+            | Self::UnknownExportFormat { span, .. }
+            | Self::EmptyExportFormats { span, .. }
+            | Self::MissingExportParam { span, .. }
+            | Self::UnknownExportFlatten { span, .. }
+            | Self::ExportableWithoutExport { span, .. } => Some(span),
+        }
+    }
+}
+
 impl fmt::Display for DslError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -327,8 +386,14 @@ impl fmt::Display for DslError {
                     "invalid integer range at {span}: min ({min}) > max ({max})"
                 )
             }
-            Self::UnknownAnnotation { name, span } => {
+            Self::UnknownAnnotation { name, span, .. } => {
                 write!(f, "unknown annotation '@{name}' at {span}")
+            }
+            Self::UnknownType { name, span } => {
+                write!(f, "unknown type '{name}' at {span}")
+            }
+            Self::UnknownModifier { name, span } => {
+                write!(f, "unknown modifier '{name}' at {span}")
             }
             Self::UnknownWidgetType { value, valid, span } => {
                 write!(
@@ -616,6 +681,7 @@ mod tests {
         let err = DslError::UnknownAnnotation {
             name: "bogus".into(),
             span: Span::new(1, 6),
+            on_field: false,
         };
         let msg = err.to_string();
         assert!(msg.contains("unknown annotation"));

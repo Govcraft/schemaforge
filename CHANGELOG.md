@@ -22,6 +22,22 @@ is pre-1.0; breaking changes bump the **minor** version per
   configuration, webhooks, hooks, file fields, the tenant hierarchy, or built-in
   schemas still restart the server, as do edits to several schemas at once on
   SurrealDB and SQL Server.
+- Schema mistakes are easier to fix, for people and language models. One run
+  reports every independent mistake in every file, instead of the first in each
+  schema, and a mistake no longer causes false errors after it. Common slips
+  such as `string`, `optional`, a trailing comma, or a missing `->` say what to
+  write instead.
+- `schemaforge parse --format json` adds `line`, `column`, `end_line`,
+  `end_column`, `label`, and `suggestion` to each error. `message` no longer
+  contains byte offsets.
+- In plain format, schema errors start with `line:column:` and end with the fix.
+
+### Fixed
+
+- `apply`, `migrate`, `serve`, `export`, `policies`, and `site generate` show
+  what is wrong in a schema file. They used to name only the file.
+- Errors about widgets, formats, colors, exports, and relations in rules point
+  at the mistake instead of the start of the file.
 
 ## [0.53.0] - 2026-12-27
 

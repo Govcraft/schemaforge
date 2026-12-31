@@ -36,19 +36,34 @@ pub enum ExitCode {
     Forbidden = 15,
 }
 
+/// The mistakes in one schema file.
+#[derive(Debug)]
+pub struct ParseFailure {
+    pub file: PathBuf,
+    pub source_text: String,
+    pub errors: Vec<DslError>,
+}
+
+fn list_files(failures: &[ParseFailure]) -> String {
+    if failures.is_empty() {
+        return "the schema files".to_string();
+    }
+    failures
+        .iter()
+        .map(|failure| failure.file.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Errors returned by CLI command handlers.
 ///
 /// Each variant maps to an `ExitCode` and can produce structured
 /// output in JSON mode.
 #[derive(Debug, thiserror::Error)]
 pub enum CliError {
-    /// Parse errors from schema-forge-dsl.
-    #[error("parse errors in {file}")]
-    Parse {
-        errors: Vec<DslError>,
-        source_text: String,
-        file: PathBuf,
-    },
+    /// Parse errors from schema-forge-dsl. Empty when already printed.
+    #[error("parse errors in {}", list_files(.failures))]
+    Parse { failures: Vec<ParseFailure> },
 
     /// Backend connection/query errors.
     #[error("backend error: {0}")]
@@ -200,14 +215,19 @@ impl CliError {
     /// Serializes this error as a JSON value for `--format json` output.
     pub fn to_json(&self) -> serde_json::Value {
         match self {
-            Self::Parse { errors, file, .. } => {
-                let error_list: Vec<serde_json::Value> = errors
-                    .iter()
-                    .map(|e| serde_json::json!({ "message": e.to_string() }))
-                    .collect();
+            Self::Parse { failures } => {
+                let mut error_list = Vec::new();
+                for failure in failures {
+                    for mut error in
+                        crate::diagnostic::diagnostics_json(&failure.errors, &failure.source_text)
+                    {
+                        error["file"] = failure.file.display().to_string().into();
+                        error_list.push(error);
+                    }
+                }
                 serde_json::json!({
                     "error": "parse_error",
-                    "file": file.display().to_string(),
+                    "file": list_files(failures),
                     "errors": error_list,
                 })
             }
@@ -282,11 +302,13 @@ mod tests {
     #[test]
     fn parse_error_exit_code() {
         let err = CliError::Parse {
-            errors: vec![DslError::InvalidToken {
-                span: Span::new(0, 1),
+            failures: vec![ParseFailure {
+                errors: vec![DslError::InvalidToken {
+                    span: Span::new(0, 1),
+                }],
+                source_text: "x".into(),
+                file: PathBuf::from("test.schema"),
             }],
-            source_text: "x".into(),
-            file: PathBuf::from("test.schema"),
         };
         assert_eq!(err.exit_code(), ExitCode::ParseError);
     }
@@ -341,9 +363,11 @@ mod tests {
     #[test]
     fn display_parse_error() {
         let err = CliError::Parse {
-            errors: vec![],
-            source_text: String::new(),
-            file: PathBuf::from("test.schema"),
+            failures: vec![ParseFailure {
+                errors: vec![],
+                source_text: String::new(),
+                file: PathBuf::from("test.schema"),
+            }],
         };
         assert!(err.to_string().contains("test.schema"));
     }
@@ -369,11 +393,13 @@ mod tests {
     #[test]
     fn to_json_parse_error() {
         let err = CliError::Parse {
-            errors: vec![DslError::InvalidToken {
-                span: Span::new(0, 1),
+            failures: vec![ParseFailure {
+                errors: vec![DslError::InvalidToken {
+                    span: Span::new(0, 1),
+                }],
+                source_text: "x".into(),
+                file: PathBuf::from("test.schema"),
             }],
-            source_text: "x".into(),
-            file: PathBuf::from("test.schema"),
         };
         let json = err.to_json();
         assert_eq!(json["error"], "parse_error");
