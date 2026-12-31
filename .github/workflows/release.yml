@@ -12,7 +12,7 @@ env:
   # Pinned schemaforge-console release whose signed `dist` bundle is embedded
   # into the binary. Bump in lockstep with console changes; the build verifies
   # this release's keyless signature (identity-pinned) before embedding it.
-  CONSOLE_VERSION: v0.1.0
+  CONSOLE_VERSION: v0.2.0
 
 jobs:
   validate:

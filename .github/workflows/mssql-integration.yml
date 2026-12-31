@@ -43,7 +43,7 @@ jobs:
           MSYS_NO_PATHCONV: "1"
         run: |
           set -euo pipefail
-          gh release download v0.1.0 \
+          gh release download v0.2.0 \
             --repo Govcraft/schemaforge-console \
             --pattern 'SHA256SUMS' \
             --pattern 'SHA256SUMS.sig' \
