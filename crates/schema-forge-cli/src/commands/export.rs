@@ -123,6 +123,13 @@ async fn run_openapi(
         "parameters": [{"name": "schema", "in": "path", "required": true, "schema": {"type": "string"}}, {"name": "X-Active-Tenant", "in": "header", "schema": {"type": "string"}}],
         "responses": {"200": {"description": "entity.created, entity.updated, entity.deleted; closed requires reconnect/refetch", "content": {"text/event-stream": {"schema": {"type": "string"}}}}, "400": {"description": "Invalid equality filter or active tenant"}, "401": {"description": "Bearer authentication required"}, "403": {"description": "Read or tenant membership denied"}, "404": {"description": "Events disabled or schema unknown"}, "429": {"description": "Connection limit reached"}}
     }}));
+    #[cfg(feature = "sse")]
+    paths.insert(format!("{}/schemas/events", args.base_path), serde_json::json!({"get": {
+        "summary": "Subscribe to schema changes",
+        "description": "Opt-in authenticated stream. Events do not name the schema; fetch /schemas again. No replay; refetch on reconnect.",
+        "security": [{"bearerAuth": []}],
+        "responses": {"200": {"description": "schemas.changed; closed requires reconnect/refetch", "content": {"text/event-stream": {"schema": {"type": "string"}}}}, "401": {"description": "Bearer authentication required"}, "403": {"description": "Stream authorization is no longer valid"}, "404": {"description": "Events disabled"}, "429": {"description": "Connection limit reached"}}
+    }}));
     add_login_schema_and_path(&mut paths, &mut components_schemas, &args.base_path);
     add_invitation_management_paths(
         &mut paths,

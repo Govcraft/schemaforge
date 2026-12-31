@@ -323,7 +323,7 @@ The generated `config.toml` is seeded with `[schema_forge] project_name = "my-pl
 schemaforge dev
 ```
 
-`dev` prints an address and an administrator password, then restarts the server whenever you save a schema, policy, or `config.toml`. With the PostgreSQL build it needs no database: it downloads PostgreSQL 17 once (about 12 MB on Linux and macOS, 50 MB on Windows), verifies its checksum, and runs it privately on your machine.
+`dev` prints an address and an administrator password, then follows your files: a saved schema goes live in the running server, and a saved policy or `config.toml` restarts it. With the PostgreSQL build it needs no database: it downloads PostgreSQL 17 once (about 12 MB on Linux and macOS, 50 MB on Windows), verifies its checksum, and runs it privately on your machine.
 
 - **Your data lasts until you stop `dev`.** On Linux the database lives in memory; elsewhere, or when shared memory is small, it uses a temporary folder. Saving a schema migrates the data that is there. Pass `--keep` to keep the database in `.schemaforge/dev` between runs.
 - **A save with a mistake changes nothing.** The error is shown and the last working version keeps running.

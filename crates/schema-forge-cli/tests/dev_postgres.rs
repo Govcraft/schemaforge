@@ -211,7 +211,7 @@ async fn saved_changes_migrate_live_data_and_bad_saves_leave_the_server_running(
         &project,
         "title: text required assignee: text @renamed_from(\"owner\")",
     );
-    dev.wait_for_log("Task: renamed owner to assignee  reloaded");
+    dev.wait_for_log("Task: renamed owner to assignee  live");
     assert_eq!(entities(&dev, &token).await[0]["fields"]["assignee"], "Ann");
     assert!(!dev.log().contains("ForgeInvitation"), "{}", dev.log());
     dev.stop();
@@ -233,5 +233,70 @@ async fn kept_database_survives_a_restart() {
 
     let dev = Dev::start(&project, &["--keep"]);
     assert_eq!(entities(&dev, &token).await[0]["fields"]["title"], "Kept");
+    dev.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "downloads PostgreSQL and cannot run as root"]
+async fn schemas_change_together_without_disconnecting_clients() {
+    let parent = tempfile::tempdir().unwrap();
+    let project = project(parent.path());
+    let mut dev = Dev::start(&project, &[]);
+    let token = token(&dev).await;
+    create(&dev, &token, json!({ "title": "Ship it", "owner": "Ann" })).await;
+    let mut changes = client()
+        .get(format!("{}/api/v1/forge/schemas/events", dev.base))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // Each schema refers to the other, so neither could be applied alone.
+    fs::write(
+        project.join("schemas/task.schema"),
+        "schema Task { title: text required owner: text project: -> Project }\n\
+         schema Project { name: text required tasks: -> Task[] }\n",
+    )
+    .unwrap();
+    dev.wait_for_log("live in");
+    let event = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut text = String::new();
+        while !text.contains("schemas.changed") {
+            let chunk = changes.chunk().await.unwrap().expect("stream closed");
+            text.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    });
+    event.await.expect("no schema change was announced");
+    let task = &entities(&dev, &token).await[0];
+    assert_eq!(task["fields"]["title"], "Ship it");
+    assert!(task["fields"].as_object().unwrap().contains_key("project"));
+
+    // Existing rows cannot satisfy this, so the working version stays.
+    create(&dev, &token, json!({ "title": "Ship it", "owner": "Bob" })).await;
+    fs::write(
+        project.join("schemas/task.schema"),
+        "schema Task { title: text required unique owner: text project: -> Project extra: text }\n\
+         schema Project { name: text required tasks: -> Task[] }\n",
+    )
+    .unwrap();
+    dev.wait_for_log("Still running the last working version");
+    let tasks = entities(&dev, &token).await;
+    assert_eq!(tasks.len(), 2);
+    assert!(!tasks[0]["fields"]
+        .as_object()
+        .unwrap()
+        .contains_key("extra"));
+
+    // Webhooks are set up at startup, so this one restarts.
+    fs::write(
+        project.join("schemas/task.schema"),
+        "@webhook schema Task { title: text required owner: text project: -> Project }\n\
+         schema Project { name: text required tasks: -> Task[] }\n",
+    )
+    .unwrap();
+    dev.wait_for_log("restarted in");
+    assert_eq!(entities(&dev, &token).await.len(), 2);
     dev.stop();
 }

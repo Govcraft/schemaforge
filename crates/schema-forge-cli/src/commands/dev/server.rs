@@ -7,14 +7,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt as _, AsyncRead, BufReader};
+use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWriteExt as _, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use super::log;
+use crate::commands::supervised::{Outcome, UpdateSchemas, REPLY_PREFIX};
 use crate::error::CliError;
 
 const START_TIMEOUT: Duration = Duration::from_secs(60);
+const UPDATE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Clients may hold event streams open; do not wait for them for long.
 const STOP_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -30,9 +33,10 @@ pub struct ServerCommand {
 
 pub struct Server {
     child: Child,
-    /// Closing this asks the server to stop. Kept apart from `child`, whose
-    /// `wait` would close it.
+    /// Carries requests, and asks the server to stop when closed. Kept apart
+    /// from `child`, whose `wait` would close it.
     lifeline: Option<ChildStdin>,
+    replies: mpsc::UnboundedReceiver<String>,
     /// Set for a deliberate stop, during which the server logs only noise.
     muted: Arc<AtomicBool>,
     readers: Vec<JoinHandle<()>>,
@@ -62,15 +66,17 @@ impl ServerCommand {
         let lifeline = child.stdin.take();
         let muted = Arc::new(AtomicBool::new(false));
         let mut readers = Vec::new();
+        let (sender, replies) = mpsc::unbounded_channel();
         if let Some(stdout) = child.stdout.take() {
-            readers.push(forward(stdout, self.verbose, muted.clone()));
+            readers.push(forward(stdout, self.verbose, muted.clone(), Some(sender)));
         }
         if let Some(stderr) = child.stderr.take() {
-            readers.push(forward(stderr, self.verbose, muted.clone()));
+            readers.push(forward(stderr, self.verbose, muted.clone(), None));
         }
         let mut server = Server {
             child,
             lifeline,
+            replies,
             muted,
             readers,
         };
@@ -128,6 +134,24 @@ pub fn local_client() -> reqwest::Result<reqwest::Client> {
 }
 
 impl Server {
+    /// Have the running server apply its schema files again. A server that
+    /// does not answer needs a restart.
+    pub async fn update_schemas(&mut self, allow_destructive: bool) -> Outcome {
+        let answer = tokio::time::timeout(UPDATE_TIMEOUT, async {
+            let mut request = serde_json::to_string(&UpdateSchemas { allow_destructive }).ok()?;
+            request.push('\n');
+            let lifeline = self.lifeline.as_mut()?;
+            lifeline.write_all(request.as_bytes()).await.ok()?;
+            lifeline.flush().await.ok()?;
+            serde_json::from_str(&self.replies.recv().await?).ok()
+        });
+        answer
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(Outcome::RestartNeeded)
+    }
+
     pub async fn wait(&mut self) -> Option<ExitStatus> {
         let status = self.child.wait().await.ok();
         self.finish_output().await;
@@ -157,11 +181,14 @@ fn forward(
     stream: impl AsyncRead + Unpin + Send + 'static,
     verbose: bool,
     muted: Arc<AtomicBool>,
+    replies: Option<mpsc::UnboundedSender<String>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut lines = BufReader::new(stream).lines();
         while let Ok(Some(line)) = lines.next_line().await {
-            if !muted.load(Ordering::Relaxed) {
+            if let (Some(replies), Some(reply)) = (&replies, line.strip_prefix(REPLY_PREFIX)) {
+                let _ = replies.send(reply.to_owned());
+            } else if !muted.load(Ordering::Relaxed) {
                 log::server_line(&line, verbose);
             }
         }

@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use schema_forge_backend::entity::{Entity, QueryResult};
 use schema_forge_backend::error::BackendError;
 use schema_forge_backend::tenant::TenantRef;
-use schema_forge_backend::traits::{EntityStore, SchemaBackend};
+use schema_forge_backend::traits::{EntityStore, SchemaBackend, SchemaChange};
 use schema_forge_backend::user_store::{AuthStore, ForgeUser};
 use schema_forge_core::migration::MigrationStep;
 use schema_forge_core::query::{AggregateQuery, AggregateResult, Query};
@@ -38,6 +38,24 @@ pub trait DynSchemaBackend: Send + Sync {
             Err(BackendError::MigrationFailed {
                 step: "atomic schema change".into(),
                 reason: "backend does not support atomic schema changes".into(),
+            })
+        })
+    }
+
+    /// Whether several schemas can change in one transaction.
+    fn supports_schema_batches(&self) -> bool {
+        false
+    }
+
+    /// Atomically persist every change or refuse without writes.
+    fn apply_schema_batch<'a>(
+        &'a self,
+        _changes: &'a [SchemaChange],
+    ) -> Pin<Box<dyn Future<Output = Result<(), BackendError>> + Send + Sync + 'a>> {
+        Box::pin(async {
+            Err(BackendError::MigrationFailed {
+                step: "atomic schema batch".into(),
+                reason: "backend does not support atomic schema batches".into(),
             })
         })
     }
@@ -103,6 +121,19 @@ impl<T: SchemaBackend + 'static> DynSchemaBackend for T {
     ) -> Pin<Box<dyn Future<Output = Result<(), BackendError>> + Send + Sync + 'a>> {
         Box::pin(SyncFuture::new(SchemaBackend::apply_schema_change(
             self, name, steps, definition,
+        )))
+    }
+
+    fn supports_schema_batches(&self) -> bool {
+        SchemaBackend::supports_schema_batches(self)
+    }
+
+    fn apply_schema_batch<'a>(
+        &'a self,
+        changes: &'a [SchemaChange],
+    ) -> Pin<Box<dyn Future<Output = Result<(), BackendError>> + Send + Sync + 'a>> {
+        Box::pin(SyncFuture::new(SchemaBackend::apply_schema_batch(
+            self, changes,
         )))
     }
 

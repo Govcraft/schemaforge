@@ -120,7 +120,10 @@ pub fn forge_routes() -> Router<AppState<SchemaForgeConfig>> {
         )
         .route("/users/{username}/password", post(users::change_password));
     #[cfg(feature = "sse")]
-    let router = router.route("/schemas/{schema}/events", get(events::subscribe));
+    let router = router
+        // Schema names start with a capital, so this path cannot hide one.
+        .route("/schemas/events", get(events::subscribe_schemas))
+        .route("/schemas/{schema}/events", get(events::subscribe));
     router
 }
 

@@ -7,6 +7,22 @@ is pre-1.0; breaking changes bump the **minor** version per
 
 ## [Unreleased]
 
+### Added
+
+- `GET /api/v1/forge/schemas/events` tells a signed-in client that schemas
+  changed, so an open page can fetch them again. It needs the same `sse` feature
+  and `[schema_forge.events]` setting as record events; `schemaforge dev` turns
+  it on.
+
+### Changed
+
+- `schemaforge dev` applies saved schemas inside the running server. Clients stay
+  connected, and all files change together or not at all. A change the database
+  refuses leaves the last working version running. Changes to policies,
+  configuration, webhooks, hooks, file fields, the tenant hierarchy, or built-in
+  schemas still restart the server, as do edits to several schemas at once on
+  SurrealDB and SQL Server.
+
 ## [0.53.0] - 2026-12-27
 
 ### Added

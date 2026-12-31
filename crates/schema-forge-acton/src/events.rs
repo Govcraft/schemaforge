@@ -20,6 +20,8 @@ use tokio::sync::{broadcast, oneshot};
 pub struct EventsRuntime {
     pub config: EventsConfig,
     pub(crate) broadcaster: SseBroadcaster,
+    /// Signals that schemas changed. Kept apart from committed records.
+    schema_changes: SseBroadcaster,
     pub(crate) auth_store: Arc<dyn DynAuthStore>,
     pub(crate) entity_store: Arc<dyn DynEntityStore>,
 }
@@ -42,10 +44,17 @@ impl EventsRuntime {
         bounds.validate()?;
         Ok(Self {
             broadcaster: SseBroadcaster::with_capacity(config.channel_capacity),
+            schema_changes: SseBroadcaster::with_capacity(config.channel_capacity),
             config,
             auth_store,
             entity_store,
         })
+    }
+    /// Names nothing, because subscribers may not be allowed to read every schema.
+    pub(crate) fn publish_schemas_changed(&self) {
+        let _ = self
+            .schema_changes
+            .broadcast(BroadcastMessage::new(String::new()));
     }
     fn publish(&self, event: &WebhookEvent, entity: &Entity) {
         let snapshot = CommittedSnapshot {
@@ -95,6 +104,17 @@ pub(crate) struct ActorEvents {
     configured: bool,
     connections: HashMap<ConnectionId, (String, Weak<()>)>,
 }
+impl ActorEvents {
+    pub(crate) fn runtime(&self) -> Option<Arc<EventsRuntime>> {
+        self.runtime.clone()
+    }
+}
+/// What a connection listens to.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Topic {
+    Records,
+    Schemas,
+}
 /// Configure once after InitForge, before serving requests.
 #[derive(Debug, Clone)]
 pub struct ConfigureEvents {
@@ -108,6 +128,7 @@ pub(crate) struct GetEvents {
 #[derive(Debug, Clone)]
 pub(crate) struct Subscribe {
     pub subject: String,
+    pub topic: Topic,
     pub reply: ReplyChannel<Result<Subscription, crate::error::ForgeError>>,
 }
 pub(crate) struct Subscription {
@@ -209,7 +230,10 @@ pub(crate) fn configure_actor(actor: &mut ManagedActor<Idle, ForgeActor>) {
                     (subject.clone(), Arc::downgrade(&lease)),
                 );
                 Ok(Subscription {
-                    receiver: runtime.broadcaster.subscribe(),
+                    receiver: match ctx.message().topic {
+                        Topic::Records => runtime.broadcaster.subscribe(),
+                        Topic::Schemas => runtime.schema_changes.subscribe(),
+                    },
                     _lease: lease,
                 })
             }

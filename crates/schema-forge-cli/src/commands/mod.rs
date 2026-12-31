@@ -33,6 +33,8 @@ pub mod serve_console;
 pub mod sign;
 pub mod site;
 #[cfg(feature = "server")]
+mod supervised;
+#[cfg(feature = "server")]
 pub mod token;
 pub mod trust_bundle;
 pub mod verify;

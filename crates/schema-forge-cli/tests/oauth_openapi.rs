@@ -105,6 +105,8 @@ fn export_lists_event_stream_only_when_compiled() {
     let document: serde_json::Value =
         serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
     let route = &document["paths"]["/api/v1/forge/schemas/{schema}/events"];
+    let changes = &document["paths"]["/api/v1/forge/schemas/events"];
+    assert_eq!(changes.is_object(), cfg!(feature = "sse"));
     #[cfg(feature = "sse")]
     {
         assert_eq!(

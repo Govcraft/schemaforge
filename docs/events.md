@@ -107,6 +107,17 @@ with a final generic `closed` event; no membership record payload is exposed.
 Policy changes apply to subsequent projections. Tokens expiring also end their
 streams.
 
+## Schema changes
+
+`GET /api/v1/forge/schemas/events` sends a `schemas.changed` event with an empty
+JSON object whenever a schema is created, updated, or removed through the REST
+API or by `schemaforge dev`. It needs a signed-in caller and counts toward
+`max_connections_per_user`. The event does not name the schema, because the
+caller may not be allowed to read it: fetch `GET /schemas` again, which returns
+what they may see. A restart ends the stream, so fetch again after reconnecting.
+
+## Delivery limits
+
 There is no replay buffer, cross-process delivery, or durable outbox. Only
 mutations through the shared REST/GraphQL entity handlers and create-intent commit
 path publish events; external database writes and custom direct backend calls do

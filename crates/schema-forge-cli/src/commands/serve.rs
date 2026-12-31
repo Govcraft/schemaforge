@@ -52,6 +52,11 @@ pub async fn run(
     //    error rather than minutes later behind a connect timeout.
     //    `load_svc_config` already propagates Figment errors verbatim.
     let mut svc_config = load_svc_config(global)?;
+    // Lets pages opened during development follow schema changes.
+    #[cfg(feature = "sse")]
+    if args.supervised {
+        svc_config.custom.schema_forge.events.enabled = true;
+    }
     let db_params = resolve_db_params(&svc_config)?;
     let storage_config = svc_config.custom.schema_forge.storage.clone();
 
@@ -659,8 +664,11 @@ pub async fn run(
         .with_actor::<schema_forge_acton::ExportRateLimiter>()
         .with_actor::<schema_forge_acton::InvitationCleanupActor>()
         .with_routes(routes);
+    let (supervisor_gone, stop) = oneshot::channel::<()>();
     let builder = if args.supervised {
-        builder.with_shutdown(stdin_closed())
+        builder.with_shutdown(async move {
+            let _ = stop.await;
+        })
     } else {
         builder
     };
@@ -779,18 +787,25 @@ pub async fn run(
             reply: None,
         })
         .await;
+    if args.supervised {
+        let updater = super::supervised::SchemaUpdater {
+            forge: forge_handle.clone(),
+            backend: backend_arc,
+            schema_dir: args.schema_dir,
+            verify_policy,
+            custom_dir,
+        };
+        tokio::spawn(async move {
+            super::supervised::answer_requests(updater).await;
+            drop(supervisor_gone);
+        });
+    }
     service.serve().await.map_err(|e| CliError::Server {
         message: format!("server error: {e}"),
     })?;
 
     output.success("Server shut down gracefully.");
     Ok(())
-}
-
-/// Resolve when the supervising process closes our standard input, which the
-/// operating system also does if that process is killed.
-async fn stdin_closed() {
-    let _ = tokio::io::copy(&mut tokio::io::stdin(), &mut tokio::io::sink()).await;
 }
 
 /// Connect to database with exponential backoff retries.

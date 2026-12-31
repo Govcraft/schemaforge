@@ -14,6 +14,7 @@ use schema_forge_backend::auth::RecordAccessPolicy;
 use schema_forge_backend::entity::{Entity, QueryResult};
 use schema_forge_backend::error::BackendError;
 use schema_forge_backend::tenant::TenantConfig;
+use schema_forge_backend::traits::SchemaChange;
 use schema_forge_core::migration::MigrationStep;
 use schema_forge_core::query::{AggregateQuery, AggregateResult, Query};
 use schema_forge_core::types::{DynamicValue, EntityId, FieldName, SchemaDefinition, SchemaName};
@@ -207,6 +208,17 @@ pub struct ApplyPreparedSchemaChange {
     pub definition: SchemaDefinition,
     pub remove: bool,
     pub steps: Vec<MigrationStep>,
+    pub reply: ReplyChannel<Result<(), crate::error::ForgeError>>,
+}
+
+/// Commit several prevalidated schema changes together, or none of them.
+/// Guarded against stale plans like [`ApplyPreparedSchemaChange`].
+#[derive(Clone, Debug)]
+pub struct ApplyPreparedSchemaBatch {
+    pub expected_registry: HashMap<String, SchemaDefinition>,
+    pub expected_policy: Arc<crate::authz::PolicyStoreSnapshot>,
+    pub next_policy: Arc<crate::authz::PolicyStoreSnapshot>,
+    pub changes: Vec<SchemaChange>,
     pub reply: ReplyChannel<Result<(), crate::error::ForgeError>>,
 }
 

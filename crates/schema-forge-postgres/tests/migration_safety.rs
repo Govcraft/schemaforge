@@ -1,5 +1,5 @@
 //! Live checks for migration parity, legacy repair, and relation conflicts.
-use schema_forge_backend::{BackendError, Entity, EntityStore, SchemaBackend};
+use schema_forge_backend::{BackendError, Entity, EntityStore, SchemaBackend, SchemaChange};
 use schema_forge_core::{
     migration::DiffEngine,
     types::{
@@ -94,6 +94,7 @@ async fn exercise(backend: &PgBackend) {
     defaults_populate_existing_rows_before_required_constraints(backend).await;
     inverse_transitions_drop_and_recreate_storage(backend).await;
     atomic_schema_failure_preserves_data_and_metadata(backend).await;
+    schema_batches_commit_together_or_not_at_all(backend).await;
     // Pet precedes Owner, and both reference each other.
     let mut pet = definition("Pet", Some(("owner", "Owner")));
     pet.fields[0]
@@ -424,6 +425,34 @@ async fn atomic_schema_failure_preserves_data_and_metadata(backend: &PgBackend) 
         .await
         .unwrap()
         .is_none());
+}
+
+async fn schema_batches_commit_together_or_not_at_all(backend: &PgBackend) {
+    let change = |definition: &SchemaDefinition| SchemaChange {
+        definition: definition.clone(),
+        steps: DiffEngine::create_new(definition).steps,
+    };
+    // Each needs the other, so no order of single changes would succeed.
+    let left = definition("BatchLeft", Some(("right", "BatchRight")));
+    let right = definition("BatchRight", Some(("left", "BatchLeft")));
+    let broken = definition("BatchBroken", Some(("absent", "BatchAbsent")));
+    assert!(backend
+        .apply_schema_batch(&[change(&left), change(&right), change(&broken)])
+        .await
+        .is_err());
+    for schema in [&left, &right, &broken] {
+        let stored = backend.load_schema_metadata(&schema.name).await.unwrap();
+        assert!(stored.is_none(), "{} was kept", schema.name);
+    }
+    // Creating the tables again proves the failed batch left none behind.
+    backend
+        .apply_schema_batch(&[change(&left), change(&right)])
+        .await
+        .unwrap();
+    assert_eq!(
+        backend.load_schema_metadata(&right.name).await.unwrap(),
+        Some(right)
+    );
 }
 
 async fn defaults_populate_existing_rows_before_required_constraints(backend: &PgBackend) {
