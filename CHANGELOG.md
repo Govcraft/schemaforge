@@ -7,6 +7,8 @@ is pre-1.0; breaking changes bump the **minor** version per
 
 ## [Unreleased]
 
+## [0.54.0] - 2026-12-31
+
 ### Added
 
 - `GET /api/v1/forge/schemas/events` tells a signed-in client that schemas

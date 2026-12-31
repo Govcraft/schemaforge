@@ -6753,7 +6753,7 @@ dependencies = [
 
 [[package]]
 name = "schema-forge-acton"
-version = "0.50.4"
+version = "0.50.5"
 dependencies = [
  "acton-service",
  "arc-swap",
@@ -6810,7 +6810,7 @@ dependencies = [
 
 [[package]]
 name = "schema-forge-backend"
-version = "0.23.0"
+version = "0.23.1"
 dependencies = [
  "acton-service",
  "argon2",
@@ -6839,7 +6839,7 @@ dependencies = [
 
 [[package]]
 name = "schema-forge-cli"
-version = "0.53.0"
+version = "0.54.0"
 dependencies = [
  "acton-service",
  "assert_cmd",
@@ -6927,7 +6927,7 @@ dependencies = [
 
 [[package]]
 name = "schema-forge-dsl"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "logos 0.15.1",
  "proptest",
@@ -6956,7 +6956,7 @@ dependencies = [
 
 [[package]]
 name = "schema-forge-postgres"
-version = "0.18.2"
+version = "0.18.3"
 dependencies = [
  "arc-swap",
  "chrono",
