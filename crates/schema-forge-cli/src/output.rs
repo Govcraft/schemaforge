@@ -1,7 +1,7 @@
 use console::Term;
 
 use crate::cli::GlobalOpts;
-use crate::error::CliError;
+use crate::error::{CliError, ParseFailure};
 
 /// Output format mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +84,11 @@ impl OutputContext {
 
     /// Print an error using the appropriate output mode.
     pub fn print_error(&self, err: &CliError) {
+        if let CliError::Parse { failures } = err {
+            for failure in failures {
+                self.print_parse_failure(failure);
+            }
+        }
         match self.mode {
             OutputMode::Human => {
                 if self.use_color {
@@ -100,6 +105,33 @@ impl OutputContext {
             OutputMode::Plain => {
                 eprintln!("error\t{err}");
             }
+        }
+    }
+
+    /// Print every mistake in a schema file to stderr. JSON mode reports them
+    /// as part of the error or result instead.
+    pub fn print_parse_failure(&self, failure: &ParseFailure) {
+        let filename = failure.file.display().to_string();
+        match self.mode {
+            OutputMode::Human => {
+                for report in crate::diagnostic::render_diagnostics(
+                    &failure.errors,
+                    &failure.source_text,
+                    &filename,
+                ) {
+                    eprintln!("{report:?}");
+                }
+            }
+            OutputMode::Plain => {
+                for line in crate::diagnostic::diagnostics_plain(
+                    &failure.errors,
+                    &failure.source_text,
+                    &filename,
+                ) {
+                    eprintln!("{line}");
+                }
+            }
+            OutputMode::Json => {}
         }
     }
 

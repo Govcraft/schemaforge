@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use schema_forge_signing::{FileVerifyOutcome, SigningMode, VerifyPolicy};
 
 use crate::cli::{GlobalOpts, ParseArgs};
-use crate::diagnostic::render_diagnostics;
-use crate::error::CliError;
+use crate::diagnostic::diagnostics_json;
+use crate::error::{CliError, ParseFailure};
 use crate::output::{OutputContext, OutputMode};
 use crate::tooling_config::{build_verify_policy, load_svc_config};
 
@@ -67,29 +67,18 @@ pub async fn run(
                 let error_count = errors.len();
                 total_errors += error_count;
 
-                match output.mode {
-                    OutputMode::Human => {
-                        let reports = render_diagnostics(&errors, &source_text, &filename);
-                        for report in &reports {
-                            eprintln!("{report:?}");
-                        }
-                    }
-                    OutputMode::Json => {
-                        let error_list: Vec<serde_json::Value> = errors
-                            .iter()
-                            .map(|e| serde_json::json!({ "message": e.to_string() }))
-                            .collect();
-                        all_file_results.push(serde_json::json!({
-                            "file": filename,
-                            "schemas": 0,
-                            "errors": error_list,
-                        }));
-                    }
-                    OutputMode::Plain => {
-                        for err in &errors {
-                            eprintln!("{filename}\terror\t{err}");
-                        }
-                    }
+                if output.mode == OutputMode::Json {
+                    all_file_results.push(serde_json::json!({
+                        "file": filename,
+                        "schemas": 0,
+                        "errors": diagnostics_json(&errors, &source_text),
+                    }));
+                } else {
+                    output.print_parse_failure(&ParseFailure {
+                        errors,
+                        source_text,
+                        file: file.clone(),
+                    });
                 }
             }
         }
@@ -161,9 +150,7 @@ pub async fn run(
 
     if had_errors {
         Err(CliError::Parse {
-            errors: vec![], // individual errors already rendered
-            source_text: String::new(),
-            file: PathBuf::from("(multiple)"),
+            failures: Vec::new(),
         })
     } else {
         Ok(())
@@ -226,6 +213,7 @@ pub fn parse_all_schemas(
     verify_or_report(verify_policy, &manifest_dir, &files, output)?;
 
     let mut all_schemas = Vec::new();
+    let mut failures = Vec::new();
 
     for file in &files {
         let source_text = std::fs::read_to_string(file).map_err(|e| CliError::Io {
@@ -238,13 +226,17 @@ pub fn parse_all_schemas(
                 all_schemas.extend(schemas);
             }
             Err(errors) => {
-                return Err(CliError::Parse {
+                failures.push(ParseFailure {
                     errors,
                     source_text,
                     file: file.clone(),
                 });
             }
         }
+    }
+
+    if !failures.is_empty() {
+        return Err(CliError::Parse { failures });
     }
 
     schema_forge_core::inverse_relations::pair_inverse_relations(&mut all_schemas)

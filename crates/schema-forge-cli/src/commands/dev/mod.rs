@@ -523,19 +523,16 @@ impl Session<'_> {
     }
 
     fn report_invalid(&self, error: &CliError) {
-        if let CliError::Parse {
-            errors,
-            source_text,
-            file,
-        } = error
-        {
-            log::error(&format!("{} has a mistake.", file.display()));
-            for report in crate::diagnostic::render_diagnostics(
-                errors,
-                source_text,
-                &file.display().to_string(),
-            ) {
-                eprintln!("{report:?}");
+        if let CliError::Parse { failures } = error {
+            for failure in failures {
+                log::error(&format!("{} has a mistake.", failure.file.display()));
+                for report in crate::diagnostic::render_diagnostics(
+                    &failure.errors,
+                    &failure.source_text,
+                    &failure.file.display().to_string(),
+                ) {
+                    eprintln!("{report:?}");
+                }
             }
         } else if let CliError::Config { message } = error {
             log::error(message);

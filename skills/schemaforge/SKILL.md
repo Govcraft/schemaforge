@@ -175,6 +175,8 @@ schema-forge parse --debug             # show token-level parse info
 schema-forge parse --format json       # JSON output for tooling
 ```
 
+With `--format json`, each entry under `results[].errors` has `message`, `line`, `column`, `end_line`, `end_column`, `label`, and `suggestion` (the fix, or `null`). Lines and columns count from 1. One run reports every independent mistake in every file, so fix them all before parsing again. The exit code is 3 when a file has a mistake.
+
 #### `schema-forge apply [PATHS...]`
 
 Parse schemas and apply to a running database backend. Computes diffs against stored metadata and runs migrations.

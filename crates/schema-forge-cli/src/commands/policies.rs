@@ -13,7 +13,7 @@ use crate::cli::{
 };
 use crate::commands::parse::parse_all_schemas_with_global;
 use crate::commands::schema_update::merge_schema_definitions;
-use crate::error::CliError;
+use crate::error::{CliError, ParseFailure};
 use crate::output::{OutputContext, OutputMode};
 
 /// Run the `policies` subcommand.
@@ -171,9 +171,11 @@ fn parse_system_schemas() -> Result<Vec<SchemaDefinition>, CliError> {
     let mut schemas = Vec::new();
     for source in all_system_schemas() {
         let parsed = schema_forge_dsl::parse(source).map_err(|errors| CliError::Parse {
-            errors,
-            source_text: source.to_string(),
-            file: PathBuf::from("built-in system schema"),
+            failures: vec![ParseFailure {
+                errors,
+                source_text: source.to_string(),
+                file: PathBuf::from("built-in system schema"),
+            }],
         })?;
         schemas.extend(parsed);
     }

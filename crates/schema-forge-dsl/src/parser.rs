@@ -29,6 +29,56 @@ const VALID_EXPORT_FORMATS: &[&str] = &["csv", "ndjson", "xlsx", "zip"];
 /// Canonical `@exportable(flatten: ...)` hint vocabulary, for diagnostics.
 const VALID_EXPORT_FLATTEN: &[&str] = &["json"];
 
+/// Annotations accepted before `schema`.
+pub const SCHEMA_ANNOTATIONS: &[&str] = &[
+    "access",
+    "dashboard",
+    "display",
+    "export",
+    "hook",
+    "system",
+    "tenant",
+    "version",
+    "webhook",
+];
+
+/// Annotations accepted after a field's type and modifiers.
+pub const FIELD_ANNOTATIONS: &[&str] = &[
+    "compute",
+    "default",
+    "enum_colors",
+    "exportable",
+    "field_access",
+    "format",
+    "hidden",
+    "kanban_column",
+    "list",
+    "owner",
+    "renamed_from",
+    "require",
+    "widget",
+];
+
+/// Type names accepted in a field definition.
+pub const TYPE_NAMES: &[&str] = &[
+    "text",
+    "richtext",
+    "integer",
+    "float",
+    "boolean",
+    "datetime",
+    "duration",
+    "bytes",
+    "enum",
+    "json",
+    "file",
+    "composite",
+    "map",
+];
+
+/// Modifiers accepted after a field's type.
+pub const MODIFIERS: &[&str] = &["required", "indexed", "unique", "default"];
+
 /// Recursive descent parser for the SchemaDSL grammar.
 ///
 /// Consumes a flat list of spanned tokens produced by the lexer
@@ -36,6 +86,9 @@ const VALID_EXPORT_FLATTEN: &[&str] = &["json"];
 struct Parser {
     tokens: Vec<SpannedToken>,
     pos: usize,
+    /// Mistakes found so far. Parsing continues past each one so that a single
+    /// run reports every independent mistake.
+    errors: Vec<DslError>,
     /// The full DSL source, retained so that CEL expression diagnostics can be
     /// mapped to an absolute `line:column` in the schema file.
     source: String,
@@ -72,6 +125,7 @@ impl Parser {
         Self {
             tokens,
             pos: 0,
+            errors: Vec::new(),
             source: source.to_string(),
             current_field_rules: Vec::new(),
             current_field_exportable_spans: Vec::new(),
@@ -124,54 +178,151 @@ impl Parser {
 
     // -- Grammar productions --
 
-    /// file = schema_def*
-    fn parse_file(&mut self) -> Result<Vec<SchemaDefinition>, Vec<DslError>> {
-        let mut schemas = Vec::new();
-        let mut errors = Vec::new();
-
-        while self.peek().is_some() {
-            match self.parse_schema() {
-                Ok(schema) => schemas.push(schema),
-                Err(e) => {
-                    errors.push(e);
-                    self.recover_to_next_schema();
-                }
-            }
-        }
-
-        if errors.is_empty() {
-            Ok(schemas)
-        } else {
-            Err(errors)
+    /// Keep `error` unless something was already reported at the same place.
+    fn record(&mut self, error: DslError) {
+        if !self.errors.iter().any(|known| known.span() == error.span()) {
+            self.errors.push(error);
         }
     }
 
-    /// Skip tokens until we find the next `schema` keyword or `@` annotation at top level.
-    fn recover_to_next_schema(&mut self) {
-        let mut brace_depth: i32 = 0;
-        while let Some(st) = self.peek() {
-            match st.token {
-                Token::LBrace => {
-                    brace_depth += 1;
-                    self.advance();
-                }
-                Token::RBrace => {
-                    brace_depth -= 1;
-                    self.advance();
-                    if brace_depth <= 0 {
-                        return;
+    fn token_at(&self, index: usize) -> Option<&Token> {
+        self.tokens.get(index).map(|st| &st.token)
+    }
+
+    fn is_name_at(&self, index: usize) -> bool {
+        self.token_at(index)
+            .is_some_and(|token| *token == Token::Ident || is_contextual_ident(token))
+    }
+
+    /// Whether a field definition (`name:`) starts at `index`.
+    fn is_field_start(&self, index: usize) -> bool {
+        self.is_name_at(index) && self.token_at(index + 1) == Some(&Token::Colon)
+    }
+
+    fn starts_line(&self, index: usize) -> bool {
+        let Some(previous) = index.checked_sub(1).and_then(|i| self.tokens.get(i)) else {
+            return true;
+        };
+        self.source[previous.span.end..self.tokens[index].span.start].contains('\n')
+    }
+
+    /// Whether a new schema starts at `index`: `schema Name {`, optionally
+    /// preceded by schema annotations. This never holds inside a well-formed
+    /// schema body, so there it means that a closing brace is missing.
+    fn is_schema_start(&self, mut index: usize) -> bool {
+        while self.token_at(index) == Some(&Token::At) {
+            let known = self
+                .tokens
+                .get(index + 1)
+                .is_some_and(|name| SCHEMA_ANNOTATIONS.contains(&name.text.as_str()));
+            if !known {
+                return false;
+            }
+            index += 2;
+            if self.token_at(index) == Some(&Token::LParen) {
+                let mut depth = 0usize;
+                loop {
+                    match self.token_at(index) {
+                        Some(Token::LParen) => depth += 1,
+                        Some(Token::RParen) => depth -= 1,
+                        None => return false,
+                        _ => {}
+                    }
+                    index += 1;
+                    if depth == 0 {
+                        break;
                     }
                 }
-                Token::Schema | Token::At if brace_depth == 0 => return,
-                _ => {
-                    self.advance();
+            }
+            if self.token_at(index) == Some(&Token::TripleStringLiteral) {
+                index += 1;
+            }
+        }
+        self.token_at(index) == Some(&Token::Schema)
+            && self.is_name_at(index + 1)
+            && self.token_at(index + 2) == Some(&Token::LBrace)
+    }
+
+    /// file = schema_def*
+    fn parse_file(mut self) -> Result<Vec<SchemaDefinition>, Vec<DslError>> {
+        let mut schemas = Vec::new();
+
+        while self.peek().is_some() {
+            let start = self.pos;
+            match self.parse_schema() {
+                Ok(Some(schema)) => schemas.push(schema),
+                Ok(None) => {}
+                Err(e) => {
+                    self.record(e);
+                    self.recover_to_next_schema(start);
                 }
             }
         }
+
+        if self.errors.is_empty() {
+            Ok(schemas)
+        } else {
+            Err(self.errors)
+        }
+    }
+
+    /// Skip to the next schema after the one starting at token `start` failed.
+    fn recover_to_next_schema(&mut self, start: usize) {
+        // The token that caused the error is already consumed, and may itself
+        // be the start of the next schema.
+        self.pos = self.pos.saturating_sub(1).max(start + 1);
+        while self.peek().is_some() && !self.is_schema_start(self.pos) {
+            self.advance();
+        }
+    }
+
+    /// Skip to the next field after the one starting at token `start` failed.
+    ///
+    /// Stops at the next `name:`, at the brace closing this body, or at a new
+    /// schema. Scanning from the field's start, rather than from the error,
+    /// keeps track of the parentheses and braces the field had opened.
+    fn recover_to_next_field(&mut self, start: usize) {
+        let error_at = self.pos.saturating_sub(1).max(start);
+        let mut parens = 0usize;
+        let mut braces = 0usize;
+        let mut index = start;
+        while index < self.tokens.len() {
+            if index > start {
+                let past_unclosed_paren = index > error_at && self.starts_line(index);
+                if self.is_schema_start(index)
+                    || (braces == 0
+                        && if parens == 0 {
+                            // No field continues with a plain word on a new
+                            // line, so one there is a field missing its colon.
+                            self.is_field_start(index)
+                                || (self.token_at(index) == Some(&Token::Ident)
+                                    && self.starts_line(index))
+                        } else {
+                            past_unclosed_paren && self.is_field_start(index)
+                        })
+                {
+                    break;
+                }
+            }
+            match self.tokens[index].token {
+                Token::LParen => parens += 1,
+                Token::RParen => parens = parens.saturating_sub(1),
+                Token::LBrace => braces += 1,
+                Token::RBrace if braces == 0 => break,
+                Token::RBrace => braces -= 1,
+                _ => {}
+            }
+            index += 1;
+        }
+        self.pos = index;
     }
 
     /// schema_def = annotation* "schema" IDENT "{" field_def* "}"
-    fn parse_schema(&mut self) -> Result<SchemaDefinition, DslError> {
+    ///
+    /// Returns `None` when the schema was read to its end but had mistakes,
+    /// which are then in [`Parser::errors`].
+    fn parse_schema(&mut self) -> Result<Option<SchemaDefinition>, DslError> {
+        let errors_before = self.errors.len();
         // Reset per-field rule scratch so state never leaks between schemas.
         self.current_field_rules.clear();
         self.current_field_exportable_spans.clear();
@@ -179,54 +330,70 @@ impl Parser {
         let mut exportable_sites: Vec<ExportableSite> = Vec::new();
 
         let schema_start = self.current_span().start;
-        let annotations = self.parse_annotations()?;
+        let (annotations, annotation_spans) = self.parse_annotations()?;
 
         self.expect(&Token::Schema)?;
 
         let name_tok = self.expect_ident("schema name")?;
-        let schema_name =
-            SchemaName::new(&name_tok.text).map_err(|_| DslError::InvalidSchemaName {
+        let schema_name = SchemaName::new(&name_tok.text);
+        if schema_name.is_err() {
+            self.record(DslError::InvalidSchemaName {
                 name: name_tok.text.clone(),
                 span: name_tok.span.clone(),
-            })?;
+            });
+        }
 
-        self.expect(&Token::LBrace)?;
+        let brace_at = self.pos;
+        if let Err(error) = self.expect(&Token::LBrace) {
+            if !self.is_field_start(brace_at) {
+                return Err(error);
+            }
+            // Only the brace is missing, so read the body as if it were there.
+            self.record(error);
+            self.pos = brace_at;
+        }
 
-        let fields = self.parse_fields(&mut rule_sites, &mut exportable_sites)?;
+        let (fields, field_spans) = self.parse_fields(&mut rule_sites, &mut exportable_sites);
 
         let rbrace = self.expect(&Token::RBrace)?;
         let schema_span = Span::new(schema_start, rbrace.span.end);
 
+        let schema_name = match schema_name {
+            Ok(name) if self.errors.len() == errors_before => name,
+            // The checks below need the whole schema: run on what is left of a
+            // broken one, they would report mistakes that are not there.
+            _ => return Ok(None),
+        };
+
         if fields.is_empty() {
-            return Err(DslError::EmptySchema {
+            self.record(DslError::EmptySchema {
                 name: schema_name.as_str().to_string(),
-                span: schema_span,
+                span: name_tok.span,
             });
+            return Ok(None);
         }
 
-        // Validate no duplicate field names
-        let mut seen_names = HashSet::new();
-        for field in &fields {
-            if !seen_names.insert(field.name.as_str().to_string()) {
-                return Err(DslError::DuplicateFieldName {
-                    name: field.name.as_str().to_string(),
-                    span: schema_span,
-                });
-            }
+        self.check_duplicate_fields(&fields, &field_spans);
+        if self.errors.len() > errors_before {
+            return Ok(None);
         }
 
         // Static type-check every rule expression against the field types.
         // Field names are now known-unique, so each `RuleSite` maps to exactly
-        // one field. Returns the first type error found (one error per schema).
-        self.check_rule_types(&fields, &rule_sites)?;
+        // one field.
+        for site in &rule_sites {
+            if let Err(error) = self.check_rule_types(&fields, std::slice::from_ref(site)) {
+                self.record(error);
+            }
+        }
 
         // Validate no duplicate annotation kinds
         let mut seen_kinds = HashSet::new();
-        for ann in &annotations {
+        for (ann, span) in annotations.iter().zip(annotation_spans) {
             if !seen_kinds.insert(ann.kind().to_string()) {
-                return Err(DslError::DuplicateAnnotation {
+                self.record(DslError::DuplicateAnnotation {
                     kind: ann.kind().to_string(),
-                    span: schema_span,
+                    span,
                 });
             }
         }
@@ -234,46 +401,62 @@ impl Parser {
         // Fail-closed export gate: a field may only carry `@exportable` on an
         // entity that itself declares `@export`. The absence of `@export` denies
         // every field's export eligibility, regardless of read access.
-        if !exportable_sites.is_empty() {
-            let has_export = annotations
-                .iter()
-                .any(|a| matches!(a, Annotation::Export { .. }));
-            if !has_export {
-                let site = &exportable_sites[0];
+        let has_export = annotations
+            .iter()
+            .any(|a| matches!(a, Annotation::Export { .. }));
+        if !has_export {
+            for site in exportable_sites {
                 let (line, column) = line_col_at(&self.source, site.span.start);
-                return Err(DslError::ExportableWithoutExport {
-                    field: site.field_name.clone(),
+                self.record(DslError::ExportableWithoutExport {
+                    field: site.field_name,
                     schema: schema_name.as_str().to_string(),
                     line,
                     column,
-                    span: site.span.clone(),
+                    span: site.span,
                 });
             }
         }
 
         // Validate at most one `@list(primary)` across the schema's fields.
         let mut first_primary: Option<String> = None;
-        for field in &fields {
+        for (field, span) in fields.iter().zip(&field_spans) {
             if field.list_hint() == Some(ListHint::Primary) {
                 match &first_primary {
                     None => first_primary = Some(field.name.as_str().to_string()),
                     Some(first) => {
-                        return Err(DslError::MultiplePrimaryListHints {
+                        let error = DslError::MultiplePrimaryListHints {
                             first_field: first.clone(),
                             second_field: field.name.as_str().to_string(),
-                            span: schema_span,
-                        });
+                            span: span.clone(),
+                        };
+                        self.record(error);
                     }
                 }
             }
         }
 
-        SchemaDefinition::new(SchemaId::new(), schema_name, fields, annotations).map_err(|e| {
-            DslError::CoreSchemaError {
+        if self.errors.len() > errors_before {
+            return Ok(None);
+        }
+
+        SchemaDefinition::new(SchemaId::new(), schema_name, fields, annotations)
+            .map(Some)
+            .map_err(|e| DslError::CoreSchemaError {
                 source: e,
                 span: schema_span,
+            })
+    }
+
+    fn check_duplicate_fields(&mut self, fields: &[FieldDefinition], spans: &[Span]) {
+        let mut seen = HashSet::new();
+        for (field, span) in fields.iter().zip(spans) {
+            if !seen.insert(field.name.as_str()) {
+                self.record(DslError::DuplicateFieldName {
+                    name: field.name.as_str().to_string(),
+                    span: span.clone(),
+                });
             }
-        })
+        }
     }
 
     /// Statically type-check each collected rule expression against its field's
@@ -394,12 +577,21 @@ impl Parser {
     }
 
     /// annotation* (zero or more leading annotations)
-    fn parse_annotations(&mut self) -> Result<Vec<Annotation>, DslError> {
+    ///
+    /// Also returns the span of each annotation's name.
+    fn parse_annotations(&mut self) -> Result<(Vec<Annotation>, Vec<Span>), DslError> {
         let mut annotations = Vec::new();
+        let mut spans = Vec::new();
         while self.peek_token() == Some(&Token::At) {
+            let start = self.current_span().start;
+            let end = self
+                .tokens
+                .get(self.pos + 1)
+                .map_or(start + 1, |t| t.span.end);
             annotations.push(self.parse_annotation()?);
+            spans.push(Span::new(start, end));
         }
-        Ok(annotations)
+        Ok((annotations, spans))
     }
 
     /// annotation = "@" IDENT ("(" ... ")")?
@@ -542,6 +734,7 @@ impl Parser {
                 return Err(DslError::UnknownAnnotation {
                     name: other.to_string(),
                     span: name_tok.span,
+                    on_field: false,
                 });
             }
         };
@@ -713,16 +906,52 @@ impl Parser {
     }
 
     /// field_def* (zero or more fields until '}')
+    ///
+    /// Also returns the span of each field's name. A field with a mistake is
+    /// recorded and left out, and reading continues with the next one.
     fn parse_fields(
         &mut self,
         rule_sites: &mut Vec<RuleSite>,
         exportable_sites: &mut Vec<ExportableSite>,
-    ) -> Result<Vec<FieldDefinition>, DslError> {
+    ) -> (Vec<FieldDefinition>, Vec<Span>) {
         let mut fields = Vec::new();
-        while self.peek_token() != Some(&Token::RBrace) && self.peek().is_some() {
-            fields.push(self.parse_field(rule_sites, exportable_sites)?);
+        let mut spans = Vec::new();
+        while self.peek_token() != Some(&Token::RBrace)
+            && self.peek().is_some()
+            && !self.is_schema_start(self.pos)
+        {
+            let start = self.pos;
+            let span = self.current_span();
+            let result = if !fields.is_empty() && self.is_stray_modifier() {
+                Err(DslError::UnknownModifier {
+                    name: self.tokens[start].text.clone(),
+                    span: span.clone(),
+                })
+            } else {
+                self.parse_field(rule_sites, exportable_sites)
+            };
+            match result {
+                Ok(field) => {
+                    fields.push(field);
+                    spans.push(span);
+                }
+                Err(error) => {
+                    self.record(error);
+                    self.current_field_rules.clear();
+                    self.current_field_exportable_spans.clear();
+                    self.recover_to_next_field(start);
+                }
+            }
         }
-        Ok(fields)
+        (fields, spans)
+    }
+
+    /// Whether the next token is an unknown word after a field's type, such as
+    /// `optional` in `name: text optional`.
+    fn is_stray_modifier(&self) -> bool {
+        self.peek_token() == Some(&Token::Ident)
+            && self.token_at(self.pos + 1) != Some(&Token::Colon)
+            && !self.starts_line(self.pos)
     }
 
     /// field_def = IDENT ":" type_expr modifier* field_annotation*
@@ -793,7 +1022,7 @@ impl Parser {
         field_type: &FieldType,
     ) -> Result<Vec<FieldAnnotation>, DslError> {
         let mut annotations = Vec::new();
-        while self.peek_token() == Some(&Token::At) {
+        while self.peek_token() == Some(&Token::At) && !self.is_schema_start(self.pos) {
             annotations.push(self.parse_field_annotation(field_type)?);
         }
         Ok(annotations)
@@ -946,6 +1175,7 @@ impl Parser {
             other => Err(DslError::UnknownAnnotation {
                 name: other.to_string(),
                 span: name_tok.span,
+                on_field: true,
             }),
         }
     }
@@ -1100,9 +1330,12 @@ impl Parser {
                 let constraints = self.parse_file_params()?;
                 Ok(FieldType::File(constraints))
             }
+            Token::Ident => Err(DslError::UnknownType {
+                name: tok.text,
+                span: tok.span,
+            }),
             _ => Err(DslError::UnexpectedToken {
-                expected: "type name (text, integer, float, boolean, datetime, duration, bytes, enum, richtext, json, file, composite, or ->)"
-                    .to_string(),
+                expected: format!("type name ({}, or ->)", TYPE_NAMES.join(", ")),
                 found: format!("{} ('{}')", tok.token.description(), tok.text),
                 span: tok.span,
             }),
@@ -1493,8 +1726,8 @@ impl Parser {
         // type-check pass keys on top-level schema field names).
         let mut composite_rule_sites: Vec<RuleSite> = Vec::new();
         let mut composite_exportable_sites: Vec<ExportableSite> = Vec::new();
-        let fields =
-            self.parse_fields(&mut composite_rule_sites, &mut composite_exportable_sites)?;
+        let (fields, field_spans) =
+            self.parse_fields(&mut composite_rule_sites, &mut composite_exportable_sites);
 
         // `@exportable` is a top-level field opt-in; a composite sub-field cannot
         // carry it (the whole composite is exported as a single value). Reject it
@@ -1513,15 +1746,7 @@ impl Parser {
         self.expect(&Token::RBrace)?;
 
         // Validate no duplicate field names within composite
-        let mut seen = HashSet::new();
-        for field in &fields {
-            if !seen.insert(field.name.as_str().to_string()) {
-                return Err(DslError::DuplicateFieldName {
-                    name: field.name.as_str().to_string(),
-                    span: self.current_span(),
-                });
-            }
-        }
+        self.check_duplicate_fields(&fields, &field_spans);
 
         Ok(FieldType::Composite(fields))
     }
@@ -1890,7 +2115,7 @@ fn map_content_offset_to_source(
 /// Resolve a 0-based byte `offset` into `source` to a 1-based `(line, column)`,
 /// where the column is counted in Unicode scalar values (chars), matching the
 /// CEL engine's column convention.
-fn line_col_at(source: &str, offset: usize) -> (usize, usize) {
+pub fn line_col_at(source: &str, offset: usize) -> (usize, usize) {
     let clamped = offset.min(source.len());
     let mut line = 1usize;
     let mut column = 1usize;
@@ -1959,8 +2184,7 @@ fn extract_i64_param(
 #[instrument(skip(source), fields(source_len = source.len()))]
 pub fn parse(source: &str) -> Result<Vec<SchemaDefinition>, Vec<DslError>> {
     let tokens = crate::lexer::tokenize(source)?;
-    let mut parser = Parser::new(tokens, source);
-    parser.parse_file()
+    Parser::new(tokens, source).parse_file()
 }
 
 #[cfg(test)]
@@ -2444,6 +2668,133 @@ mod tests {
         );
         assert_eq!(schema.fields.len(), 1);
         assert!(schema.fields[0].is_required());
+    }
+
+    // -- Recovery --
+
+    /// Every error in `source` as the text it points at.
+    fn mistakes(source: &str) -> Vec<String> {
+        parse(source)
+            .unwrap_err()
+            .iter()
+            .map(|error| match error.span() {
+                Some(span) => source[span.start..span.end].to_string(),
+                None => "<end>".to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_broken_field_is_reported_once() {
+        assert_eq!(
+            mistakes(
+                r#"schema Task {
+                    title: txt(max: 80) required @require("title != ''", "Needed")
+                    done: bool
+                    due text
+                    size: integer(min: 9, max: 1) @owner
+                    notes: text @bogus(a: "b")
+                }
+                @display("name")
+                schema Person { name: strng }"#
+            ),
+            ["txt", "bool", "text", "(", "bogus", "strng"]
+        );
+    }
+
+    #[test]
+    fn a_broken_schema_does_not_add_errors_to_the_next() {
+        for (source, expected) in [
+            (
+                "schema task { a: text @owner }\nschema B { b: text }",
+                "task",
+            ),
+            ("schma A { a: text @owner }\nschema B { b: text }", "schma"),
+            ("schema A a: text @owner }\nschema B { b: text }", "a"),
+            ("schema { a: text @owner }\nschema B { b: text }", "{"),
+            ("@bogus schema A { a: text @owner }", "bogus"),
+        ] {
+            assert_eq!(mistakes(source), [expected], "{source}");
+        }
+    }
+
+    #[test]
+    fn a_missing_closing_brace_is_reported_where_the_next_schema_starts() {
+        let next = "@export(formats: [csv], max_rows: 5)\nschema B { b: text @exportable }";
+        for body in ["a: text", "a: composite { b: text", "a: txt"] {
+            let source = format!("schema A {{ {body}\n{next}");
+            let errors = parse(&source).unwrap_err();
+            let last = errors.last().unwrap();
+            assert!(
+                matches!(last, DslError::UnexpectedToken { expected, .. } if expected == "'}'"),
+                "{source}: {errors:?}"
+            );
+            assert_eq!(last.span().unwrap().start, source.find("@export(").unwrap());
+        }
+    }
+
+    #[test]
+    fn an_unclosed_parenthesis_does_not_hide_the_next_field() {
+        assert_eq!(
+            mistakes("schema A {\n a: text(max: 10 required\n b: txt\n}"),
+            ["required", "txt"]
+        );
+    }
+
+    #[test]
+    fn mistakes_inside_a_composite_stay_there() {
+        assert_eq!(
+            mistakes("schema A { a: composite { b: txt c: text c: text } required d: bool }"),
+            ["txt", "c", "bool"]
+        );
+    }
+
+    #[test]
+    fn unknown_words_after_a_type_are_modifiers() {
+        let errors = parse("schema A {\n a: text optional\n b: text\n}").unwrap_err();
+        assert!(
+            matches!(&errors[..], [DslError::UnknownModifier { name, .. }] if name == "optional")
+        );
+    }
+
+    #[test]
+    fn duplicates_point_at_the_repeat() {
+        let source = "@version(1) @version(2) schema A { a: text }";
+        assert_eq!(parse(source).unwrap_err()[0].span().unwrap().start, 12);
+        let source = "schema A { a: text b: text a: text }";
+        assert_eq!(parse(source).unwrap_err()[0].span().unwrap().start, 27);
+    }
+
+    #[test]
+    fn all_rule_errors_in_a_schema_are_reported() {
+        let errors = parse(
+            r#"schema A { a: integer @require("a + 1", "x") b: integer @require("b + 1", "x") }"#,
+        )
+        .unwrap_err();
+        assert_eq!(errors.len(), 2, "{errors:?}");
+    }
+
+    #[test]
+    fn annotation_lists_match_the_parser() {
+        let unknown = |source: String| {
+            parse(&source).is_err_and(|errors| {
+                errors
+                    .iter()
+                    .any(|error| matches!(error, DslError::UnknownAnnotation { .. }))
+            })
+        };
+        for name in SCHEMA_ANNOTATIONS {
+            assert!(
+                !unknown(format!("@{name} schema A {{ a: text }}")),
+                "{name}"
+            );
+        }
+        for name in FIELD_ANNOTATIONS {
+            assert!(
+                !unknown(format!("schema A {{ a: text @{name} }}")),
+                "{name}"
+            );
+        }
     }
 
     // -- Error cases --

@@ -410,6 +410,59 @@ fn parse_json_format() {
         .stdout(predicate::str::contains("\"schemas\""));
 }
 
+/// One mistake in each of two files must come back complete from a single run.
+#[test]
+fn mistakes_are_reported_with_position_and_fix_for_every_file() {
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("a.schema"),
+        "schema Task {\n    title: string required @require(\"title != ''\", \"Needed\")\n    done: bool\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("b.schema"),
+        "schema Note {\n    body: text optional\n}\n",
+    )
+    .unwrap();
+    let path = dir.path().to_str().unwrap();
+
+    let output = schema_forge()
+        .args(["--format", "json", "parse", path])
+        .assert()
+        .failure()
+        .code(3)
+        .get_output()
+        .stdout
+        .clone();
+    let report: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(report["errors"], 3, "{report}");
+    let first = &report["results"][0]["errors"][0];
+    assert_eq!(first["line"], 2);
+    assert_eq!(first["column"], 12);
+    assert_eq!(first["suggestion"], "Use `text`.");
+
+    // Commands that use the schemas say the same instead of only naming a file.
+    let site = |format: &str| {
+        let out = dir.path().join("site");
+        let output = schema_forge()
+            .args(["--format", format, "site", "generate", "--schema-dir", path])
+            .args(["--out-dir", out.to_str().unwrap()])
+            .assert()
+            .failure()
+            .code(3)
+            .get_output()
+            .stderr
+            .clone();
+        String::from_utf8(output).unwrap()
+    };
+    let human = site("human");
+    assert!(human.contains("a.schema:2:12"), "{human}");
+    assert!(human.contains("b.schema:2:16"), "{human}");
+    let json = site("json");
+    assert!(json.contains("Use `boolean`."), "{json}");
+    assert!(json.contains("b.schema"), "{json}");
+}
+
 #[test]
 fn parse_directory_with_schema_files() {
     let dir = TempDir::new().unwrap();
