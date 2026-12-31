@@ -11,7 +11,7 @@ use schema_forge_backend::conditional::{
 };
 use schema_forge_backend::entity::{Entity, QueryResult};
 use schema_forge_backend::error::BackendError;
-use schema_forge_backend::traits::{EntityStore, SchemaBackend};
+use schema_forge_backend::traits::{EntityStore, SchemaBackend, SchemaChange};
 use schema_forge_core::migration::MigrationStep;
 use schema_forge_core::query::{AggregateQuery, AggregateResult, Query};
 use schema_forge_core::types::{
@@ -267,6 +267,86 @@ impl PgBackend {
                     })?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Apply every `(name, steps, definition)` in one transaction. A missing
+    /// definition removes the schema's metadata.
+    async fn change_schemas(
+        &self,
+        changes: &[(&SchemaName, &[MigrationStep], Option<&SchemaDefinition>)],
+    ) -> Result<(), BackendError> {
+        let mut tx = self.pool.begin().await.map_err(schema_change_error)?;
+        // Serialize administrative metadata changes while retaining transactional DDL visibility.
+        sqlx::query(&format!(
+            "LOCK TABLE \"{SCHEMA_META_TABLE}\" IN SHARE ROW EXCLUSIVE MODE"
+        ))
+        .execute(&mut *tx)
+        .await
+        .map_err(schema_change_error)?;
+        let mut definitions = Self::fetch_metadata_on(&mut tx).await?;
+        for (name, steps, definition) in changes {
+            Self::change_schema_on(&mut tx, &mut definitions, name, steps, *definition).await?;
+        }
+        Self::reconcile_constraints_on(&mut tx, &definitions, true).await?;
+        tx.commit().await.map_err(schema_change_error)?;
+        self.invalidate_schema_cache();
+        Ok(())
+    }
+
+    /// Change one schema and keep `definitions` equal to the stored metadata.
+    async fn change_schema_on(
+        connection: &mut sqlx::PgConnection,
+        definitions: &mut Vec<SchemaDefinition>,
+        name: &SchemaName,
+        steps: &[MigrationStep],
+        definition: Option<&SchemaDefinition>,
+    ) -> Result<(), BackendError> {
+        if let Some(definition) = definition {
+            if &definition.name != name {
+                return Err(BackendError::MigrationFailed {
+                    step: "atomic schema change".into(),
+                    reason: "schema name does not match metadata".into(),
+                });
+            }
+            if let Some(existing) = definitions.iter().find(|schema| &schema.name == name) {
+                schema_forge_core::migration::DiffEngine::validate_transition(existing, definition)
+                    .map_err(|error| BackendError::MigrationFailed {
+                        step: "validate schema transition".into(),
+                        reason: error.to_string(),
+                    })?;
+            }
+        }
+        for step in steps {
+            for statement in migration_step_to_sql(name.as_str(), step) {
+                sqlx::query(&statement)
+                    .execute(&mut *connection)
+                    .await
+                    .map_err(schema_change_error)?;
+            }
+        }
+        if !steps.is_empty() {
+            Self::invalidate_schema_revisions(connection, name).await?;
+        }
+        definitions.retain(|schema| &schema.name != name);
+        if let Some(definition) = definition {
+            Self::repair_float_columns_on(connection, definition).await?;
+            let json =
+                serde_json::to_value(definition).map_err(|error| BackendError::Internal {
+                    message: error.to_string(),
+                })?;
+            sqlx::query(&format!("INSERT INTO \"{SCHEMA_META_TABLE}\" (name, definition) VALUES ($1, $2) ON CONFLICT (name) DO UPDATE SET definition = $2"))
+                .bind(name.as_str()).bind(json).execute(&mut *connection).await.map_err(schema_change_error)?;
+            definitions.push(definition.clone());
+        } else {
+            sqlx::query(&format!(
+                "DELETE FROM \"{SCHEMA_META_TABLE}\" WHERE name = $1"
+            ))
+            .bind(name.as_str())
+            .execute(&mut *connection)
+            .await
+            .map_err(schema_change_error)?;
         }
         Ok(())
     }
@@ -617,6 +697,13 @@ impl PgBackend {
     }
 }
 
+fn schema_change_error(error: sqlx::Error) -> BackendError {
+    BackendError::MigrationFailed {
+        step: "atomic schema change".into(),
+        reason: error.to_string(),
+    }
+}
+
 impl SchemaBackend for PgBackend {
     async fn apply_schema_change(
         &self,
@@ -624,68 +711,25 @@ impl SchemaBackend for PgBackend {
         steps: &[MigrationStep],
         definition: Option<&SchemaDefinition>,
     ) -> Result<(), BackendError> {
-        let fail = |error: sqlx::Error| BackendError::MigrationFailed {
-            step: "atomic schema change".into(),
-            reason: error.to_string(),
-        };
-        let mut tx = self.pool.begin().await.map_err(fail)?;
-        // Serialize administrative metadata changes while retaining transactional DDL visibility.
-        sqlx::query(&format!(
-            "LOCK TABLE \"{SCHEMA_META_TABLE}\" IN SHARE ROW EXCLUSIVE MODE"
-        ))
-        .execute(&mut *tx)
-        .await
-        .map_err(fail)?;
-        let mut definitions = Self::fetch_metadata_on(&mut tx).await?;
-        if let Some(definition) = definition {
-            if &definition.name != name {
-                return Err(BackendError::MigrationFailed {
-                    step: "atomic schema change".into(),
-                    reason: "schema name does not match metadata".into(),
-                });
-            }
-            if let Some(existing) = definitions.iter().find(|schema| &schema.name == name) {
-                schema_forge_core::migration::DiffEngine::validate_transition(existing, definition)
-                    .map_err(|error| BackendError::MigrationFailed {
-                        step: "validate schema transition".into(),
-                        reason: error.to_string(),
-                    })?;
-            }
-        }
-        for step in steps {
-            for statement in migration_step_to_sql(name.as_str(), step) {
-                sqlx::query(&statement)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(fail)?;
-            }
-        }
-        if !steps.is_empty() {
-            Self::invalidate_schema_revisions(&mut tx, name).await?;
-        }
-        definitions.retain(|schema| &schema.name != name);
-        if let Some(definition) = definition {
-            Self::repair_float_columns_on(&mut tx, definition).await?;
-            let json =
-                serde_json::to_value(definition).map_err(|error| BackendError::Internal {
-                    message: error.to_string(),
-                })?;
-            sqlx::query(&format!("INSERT INTO \"{SCHEMA_META_TABLE}\" (name, definition) VALUES ($1, $2) ON CONFLICT (name) DO UPDATE SET definition = $2"))
-                .bind(name.as_str()).bind(json).execute(&mut *tx).await.map_err(fail)?;
-            definitions.push(definition.clone());
-        } else {
-            sqlx::query(&format!(
-                "DELETE FROM \"{SCHEMA_META_TABLE}\" WHERE name = $1"
-            ))
-            .bind(name.as_str())
-            .execute(&mut *tx)
-            .await
-            .map_err(fail)?;
-        }
-        Self::reconcile_constraints_on(&mut tx, &definitions, true).await?;
-        tx.commit().await.map_err(fail)?;
-        self.invalidate_schema_cache();
-        Ok(())
+        self.change_schemas(&[(name, steps, definition)]).await
+    }
+
+    fn supports_schema_batches(&self) -> bool {
+        true
+    }
+
+    async fn apply_schema_batch(&self, changes: &[SchemaChange]) -> Result<(), BackendError> {
+        let changes: Vec<_> = changes
+            .iter()
+            .map(|change| {
+                (
+                    &change.definition.name,
+                    change.steps.as_slice(),
+                    Some(&change.definition),
+                )
+            })
+            .collect();
+        self.change_schemas(&changes).await
     }
 
     async fn finalize_schema_migrations(&self) -> Result<(), BackendError> {

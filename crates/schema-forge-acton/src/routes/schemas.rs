@@ -264,6 +264,15 @@ fn tenant_structure(schemas: &[SchemaDefinition]) -> Result<TenantStructure, For
     ))
 }
 
+/// Whether two registries share a tenant hierarchy. Middleware reads the
+/// hierarchy once at startup, so a different one needs a restart.
+pub fn same_tenant_structure(
+    current: &[SchemaDefinition],
+    proposed: &[SchemaDefinition],
+) -> Result<bool, ForgeError> {
+    Ok(tenant_structure(current)? == tenant_structure(proposed)?)
+}
+
 struct PreparedSchemaPolicies {
     expected_registry: std::collections::HashMap<String, SchemaDefinition>,
     expected_policy: std::sync::Arc<crate::authz::PolicyStoreSnapshot>,

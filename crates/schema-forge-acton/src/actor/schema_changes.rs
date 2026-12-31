@@ -1,12 +1,16 @@
 //! Serialized storage/registry commits using immutable preflight policy bundles.
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use acton_service::prelude::{Idle, ManagedActor, Reply};
 use schema_forge_core::types::{SchemaDefinition, SchemaName};
 
 use super::ForgeActor;
-use crate::{error::ForgeError, messages::ApplyPreparedSchemaChange};
+use crate::{
+    authz::PolicyStoreSnapshot,
+    error::ForgeError,
+    messages::{ApplyPreparedSchemaBatch, ApplyPreparedSchemaChange},
+};
 
 #[derive(Debug)]
 struct SchemaChangeFailure {
@@ -23,39 +27,39 @@ impl std::fmt::Display for SchemaChangeFailure {
 
 impl std::error::Error for SchemaChangeFailure {}
 
+#[derive(Debug)]
+struct BatchFailure(ForgeError);
+
+impl std::fmt::Display for BatchFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for BatchFailure {}
+
 pub(super) fn configure(actor: &mut ManagedActor<Idle, ForgeActor>) {
     actor.try_mutate_on::<ApplyPreparedSchemaChange, (), SchemaChangeFailure>(|actor, context| {
         let change = context.message().clone();
         let store = actor.model.policy_store.clone();
-        let unchanged = actor.model.registry == change.expected_registry
-            && store
-                .as_ref()
-                .is_some_and(|store| Arc::ptr_eq(&store.current(), &change.expected_policy));
-        if !unchanged {
+        if !is_current(
+            &actor.model,
+            &change.expected_registry,
+            &change.expected_policy,
+        ) {
             return Reply::try_pending(async move {
-                change
-                    .reply
-                    .send(Err(ForgeError::Conflict {
-                        reason: "schema_preflight_stale",
-                        message:
-                            "schemas or policies changed after validation; retry the schema change"
-                                .into(),
-                    }))
-                    .await;
+                change.reply.send(Err(stale())).await;
                 Ok(())
             });
         }
         let (Some(backend), Some(store)) = (actor.model.backend.clone(), store) else {
             return Reply::try_pending(async move {
-                change
-                    .reply
-                    .send(Err(ForgeError::Internal {
-                        message: "schema backend is not initialized".into(),
-                    }))
-                    .await;
+                change.reply.send(Err(uninitialized())).await;
                 Ok(())
             });
         };
+        #[cfg(feature = "sse")]
+        let events = actor.model.events.runtime();
         let name = change.definition.name.clone();
         // Mutable handler futures are awaited inline. No subsequent actor
         // message observes this provisional registry until storage succeeds,
@@ -86,6 +90,10 @@ pub(super) fn configure(actor: &mut ManagedActor<Idle, ForgeActor>) {
                 });
             }
             store.swap_prepared(change.next_policy);
+            #[cfg(feature = "sse")]
+            if let Some(events) = events {
+                events.publish_schemas_changed();
+            }
             change.reply.send(Ok(())).await;
             Ok(())
         })
@@ -103,4 +111,82 @@ pub(super) fn configure(actor: &mut ManagedActor<Idle, ForgeActor>) {
         let error = failure.cause.clone();
         Reply::pending(async move { reply.send(Err(error)).await })
     });
+
+    actor.try_mutate_on::<ApplyPreparedSchemaBatch, (), BatchFailure>(|actor, context| {
+        let batch = context.message().clone();
+        if !is_current(
+            &actor.model,
+            &batch.expected_registry,
+            &batch.expected_policy,
+        ) {
+            return Reply::try_pending(async move {
+                batch.reply.send(Err(stale())).await;
+                Ok(())
+            });
+        }
+        let (Some(backend), Some(store)) = (
+            actor.model.backend.clone(),
+            actor.model.policy_store.clone(),
+        ) else {
+            return Reply::try_pending(async move {
+                batch.reply.send(Err(uninitialized())).await;
+                Ok(())
+            });
+        };
+        #[cfg(feature = "sse")]
+        let events = actor.model.events.runtime();
+        // As above, no other message observes the registry before storage commits.
+        for change in &batch.changes {
+            actor.model.registry.insert(
+                change.definition.name.to_string(),
+                change.definition.clone(),
+            );
+        }
+        Reply::try_pending(async move {
+            backend
+                .apply_schema_batch(&batch.changes)
+                .await
+                .map_err(|error| BatchFailure(error.into()))?;
+            store.swap_prepared(batch.next_policy);
+            #[cfg(feature = "sse")]
+            if let Some(events) = events {
+                events.publish_schemas_changed();
+            }
+            batch.reply.send(Ok(())).await;
+            Ok(())
+        })
+    });
+    actor.on_error::<ApplyPreparedSchemaBatch, BatchFailure>(|actor, context, failure| {
+        // The batch only started because the registry equalled this one.
+        actor.model.registry = context.message().expected_registry.clone();
+        let reply = context.message().reply.clone();
+        let error = failure.0.clone();
+        Reply::pending(async move { reply.send(Err(error)).await })
+    });
+}
+
+/// Whether the registry and policies are still those a plan was made from.
+fn is_current(
+    model: &ForgeActor,
+    registry: &HashMap<String, SchemaDefinition>,
+    policy: &Arc<PolicyStoreSnapshot>,
+) -> bool {
+    &model.registry == registry
+        && model
+            .policy_store
+            .as_ref()
+            .is_some_and(|store| Arc::ptr_eq(&store.current(), policy))
+}
+
+fn stale() -> ForgeError {
+    ForgeError::Conflict {
+        reason: "schema_preflight_stale",
+        message: "schemas or policies changed after validation; retry the schema change".into(),
+    }
+}
+
+fn uninitialized() -> ForgeError {
+    ForgeError::Internal {
+        message: "schema backend is not initialized".into(),
+    }
 }

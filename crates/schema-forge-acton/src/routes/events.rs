@@ -8,14 +8,14 @@ use crate::{
     access::{check_schema_access, AccessAction, OptionalClaims},
     config::SchemaForgeConfig,
     error::ForgeError,
-    events::{self, CommittedSnapshot, EventsRuntime, Subscribe, Subscription},
+    events::{self, CommittedSnapshot, EventsRuntime, Subscribe, Subscription, Topic},
     messages::{GetSchema, GetTenantConfig, ReplyChannel},
     middleware::tenant_scope,
     ForgeActor,
 };
 use acton_service::{
     middleware::Claims,
-    prelude::ActorHandleInterface,
+    prelude::{ActorHandle, ActorHandleInterface},
     sse::{Event, KeepAlive, Sse},
     state::AppState,
 };
@@ -96,7 +96,8 @@ struct SubscriberEvent<'a> {
 struct StreamState {
     state: AppState<SchemaForgeConfig>,
     runtime: Arc<EventsRuntime>,
-    schema: SchemaDefinition,
+    /// The schema whose records are streamed, or `None` for schema changes.
+    schema: Option<SchemaDefinition>,
     claims: Claims,
     headers: HeaderMap,
     filters: Vec<(String, DynamicValue)>,
@@ -233,10 +234,13 @@ impl StreamState {
             if !self.identity_valid().await {
                 return Some(self.close("authorization_changed"));
             }
+            let Some(subscribed) = &self.schema else {
+                return Some(Event::default().event("schemas.changed").data("{}"));
+            };
             let Ok(snapshot) = serde_json::from_str::<CommittedSnapshot>(&message.data) else {
                 return Some(self.close("stream_error"));
             };
-            if snapshot.schema != self.schema.name.as_str() {
+            if snapshot.schema != subscribed.name.as_str() {
                 continue;
             }
             let Some(forge) = self.state.actor::<ForgeActor>() else {
@@ -253,14 +257,14 @@ impl StreamState {
             else {
                 return Some(self.close("schema_changed"));
             };
-            self.schema = schema;
+            self.schema = Some(schema.clone());
             let Ok(entity) = snapshot.entity() else {
                 return Some(self.close("stream_error"));
             };
             // Record authorization always sees the full committed/pre-delete snapshot.
             let projection = entities::project_read_snapshot(
                 &self.state,
-                &self.schema,
+                &schema,
                 entity,
                 Some(&self.claims),
                 &self.headers,
@@ -299,14 +303,11 @@ impl StreamState {
         }
     }
 }
-/// GET /schemas/{schema}/events. No replay and no credentials in query parameters.
-pub async fn subscribe(
-    State(state): State<AppState<SchemaForgeConfig>>,
-    Path(name): Path<String>,
-    OptionalClaims(claims): OptionalClaims,
-    headers: HeaderMap,
-    Query(params): Query<HashMap<String, String>>,
-) -> Result<Response, ForgeError> {
+/// The actor and stream settings, for a signed-in caller while events are enabled.
+async fn admit(
+    state: &AppState<SchemaForgeConfig>,
+    claims: Option<Claims>,
+) -> Result<(ActorHandle, Arc<EventsRuntime>, Claims), ForgeError> {
     let forge = state
         .actor::<ForgeActor>()
         .ok_or_else(|| ForgeError::Internal {
@@ -321,6 +322,27 @@ pub async fn subscribe(
     let claims = claims.ok_or_else(|| ForgeError::Unauthorized {
         message: "Authentication required.".into(),
     })?;
+    Ok((forge.clone(), runtime, claims))
+}
+/// GET /schemas/events. Says that some schema changed, never which one: clients
+/// fetch `/schemas` again, which returns only what they may read.
+pub async fn subscribe_schemas(
+    State(state): State<AppState<SchemaForgeConfig>>,
+    OptionalClaims(claims): OptionalClaims,
+    headers: HeaderMap,
+) -> Result<Response, ForgeError> {
+    let (forge, runtime, claims) = admit(&state, claims).await?;
+    open(state, &forge, runtime, claims, headers, None, Vec::new()).await
+}
+/// GET /schemas/{schema}/events. No replay and no credentials in query parameters.
+pub async fn subscribe(
+    State(state): State<AppState<SchemaForgeConfig>>,
+    Path(name): Path<String>,
+    OptionalClaims(claims): OptionalClaims,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<Response, ForgeError> {
+    let (forge, runtime, claims) = admit(&state, claims).await?;
     let (tx, rx) = oneshot::channel();
     forge
         .send(GetSchema {
@@ -340,6 +362,26 @@ pub async fn subscribe(
     let store = entities::fetch_export_policy_store(&state).await?;
     check_schema_access(&store, &schema, Some(&claims), AccessAction::Read)?;
     let filters = filters(&state, &schema, &claims, &params).await?;
+    open(
+        state,
+        &forge,
+        runtime,
+        claims,
+        headers,
+        Some(schema),
+        filters,
+    )
+    .await
+}
+async fn open(
+    state: AppState<SchemaForgeConfig>,
+    forge: &ActorHandle,
+    runtime: Arc<EventsRuntime>,
+    claims: Claims,
+    headers: HeaderMap,
+    schema: Option<SchemaDefinition>,
+    filters: Vec<(String, DynamicValue)>,
+) -> Result<Response, ForgeError> {
     let local_account = runtime
         .auth_store
         .get_user(account_username(&claims))
@@ -352,6 +394,10 @@ pub async fn subscribe(
     forge
         .send(Subscribe {
             subject: claims.sub.clone(),
+            topic: match schema {
+                Some(_) => Topic::Records,
+                None => Topic::Schemas,
+            },
             reply: ReplyChannel::new(tx),
         })
         .await;

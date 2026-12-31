@@ -20,7 +20,7 @@ pub use invite_store::{
 };
 pub use tenant::TenantRef;
 pub use tenant::{TenantConfig, TenantConfigError, TenantLevel};
-pub use traits::{EntityStore, SchemaBackend};
+pub use traits::{EntityStore, SchemaBackend, SchemaChange};
 pub use user_store::{AuthStore, ForgeUser};
 
 /// Optional atomic record mutation types.

@@ -132,8 +132,25 @@ async fn streams_require_authentication_known_schema_and_readable_equality_filte
     assert_eq!(event["entity"]["fields"]["title"], "Match");
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn schema_change_stream_requires_a_signed_in_caller() {
+    let f = fixture(enabled()).await;
+    for (app, expected) in [
+        (&f.anonymous, StatusCode::UNAUTHORIZED),
+        (&f.app, StatusCode::OK),
+    ] {
+        let response = request(app, "GET", "/schemas/events", serde_json::Value::Null).await;
+        assert_eq!(response.status(), expected);
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn disabled_streams_are_404() {
     let f = fixture(EventsConfig::default()).await;
+    assert_eq!(
+        request(&f.app, "GET", "/schemas/events", serde_json::Value::Null)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
     assert_eq!(
         request(
             &f.app,

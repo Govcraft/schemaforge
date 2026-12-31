@@ -114,6 +114,7 @@ pub enum Commands {
     #[cfg(feature = "server")]
     #[command(
         long_about = "Run the project locally and reload it when files change.\n\n\
+        A saved schema goes live in the running server; a saved policy or setting restarts it. \
         Creates an administrator account and prints its password. A save that does not \
         parse or validate leaves the last working version running, and a save that would \
         delete data asks first. For local development only; use `serve` for deployments."

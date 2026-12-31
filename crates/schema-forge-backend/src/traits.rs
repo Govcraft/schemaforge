@@ -7,6 +7,13 @@ use schema_forge_core::types::{DynamicValue, EntityId, FieldName, SchemaDefiniti
 use crate::entity::{Entity, QueryResult};
 use crate::error::BackendError;
 
+/// A schema definition to store, with the steps that bring its table up to date.
+#[derive(Debug, Clone)]
+pub struct SchemaChange {
+    pub definition: SchemaDefinition,
+    pub steps: Vec<MigrationStep>,
+}
+
 /// Storage-agnostic trait for schema lifecycle operations.
 ///
 /// Implementations handle:
@@ -30,6 +37,36 @@ pub trait SchemaBackend: Send + Sync {
                 step: "atomic schema change".into(),
                 reason: "backend does not support atomic schema changes".into(),
             })
+        }
+    }
+
+    /// Whether [`Self::apply_schema_batch`] can change several schemas atomically.
+    fn supports_schema_batches(&self) -> bool {
+        false
+    }
+
+    /// Apply every change and its metadata in one transaction, or none of them.
+    /// Adapters without batch support accept a single change only.
+    fn apply_schema_batch(
+        &self,
+        changes: &[SchemaChange],
+    ) -> impl Future<Output = Result<(), BackendError>> + Send {
+        async move {
+            match changes {
+                [] => Ok(()),
+                [change] => {
+                    self.apply_schema_change(
+                        &change.definition.name,
+                        &change.steps,
+                        Some(&change.definition),
+                    )
+                    .await
+                }
+                _ => Err(BackendError::MigrationFailed {
+                    step: "atomic schema batch".into(),
+                    reason: "backend cannot change several schemas atomically".into(),
+                }),
+            }
         }
     }
 

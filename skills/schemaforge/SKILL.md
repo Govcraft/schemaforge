@@ -203,7 +203,7 @@ schema-forge migrate --execute --force      # skip destructive change confirmati
 
 #### `schemaforge dev`
 
-Run a project locally and restart it when a schema, policy, or `config.toml` is saved. Prefer it to `serve` during development.
+Run a project locally and follow its files: a saved schema goes live in the running server, and a saved policy or `config.toml` restarts it. Clients can watch `GET /api/v1/forge/schemas/events` for `schemas.changed`. Prefer it to `serve` during development.
 
 ```bash
 schemaforge dev                              # PostgreSQL build: private in-memory database, no setup
@@ -212,7 +212,7 @@ schemaforge dev --db-url postgres://...      # use another database (loopback on
 schemaforge dev --admin-password <password>  # default: generated once per project, printed at start
 ```
 
-A save that does not validate leaves the last working version running. A save that deletes data waits for `y`; without a terminal, pass `--allow-destructive-migrations`. PostgreSQL refuses to run as root: use a normal user or `--db-url`.
+A save that does not validate, or that the database refuses, leaves the last working version running. A save that deletes data waits for `y`; without a terminal, pass `--allow-destructive-migrations`. PostgreSQL refuses to run as root: use a normal user or `--db-url`.
 
 #### `schema-forge serve`
 

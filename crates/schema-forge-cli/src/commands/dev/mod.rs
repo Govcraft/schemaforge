@@ -2,9 +2,8 @@
 //!
 //! This process supervises a `schemaforge serve` child. When a schema, policy,
 //! or setting is saved, the files are checked against the running database
-//! first; only a set that can start replaces the running server. Restarting,
-//! rather than updating the server in place, exercises the same startup path
-//! that production uses.
+//! first. Schema changes are then applied inside the running server, so clients
+//! stay connected. Anything the server reads only at startup restarts it.
 
 mod check;
 mod log;
@@ -26,6 +25,7 @@ use self::check::{check, Changes};
 use self::server::{Server, ServerCommand};
 use self::watch::{WatchedPaths, Watcher};
 use super::serve::resolve_custom_policies_dir;
+use super::supervised::Outcome;
 use crate::cli::{DevArgs, GlobalOpts};
 use crate::config::{load_svc_config, resolve_db_params, DbParams};
 use crate::error::CliError;
@@ -111,6 +111,7 @@ async fn develop(
         admin_password: &admin_password,
         announced: false,
         database_down: false,
+        restart_needed: false,
         reported_orphans: Vec::new(),
     }
     .run()
@@ -376,6 +377,8 @@ struct Session<'a> {
     announced: bool,
     /// Whether the last attempt failed because the database was unreachable.
     database_down: bool,
+    /// Whether a file other than a schema changed since the server started.
+    restart_needed: bool,
     reported_orphans: Vec<String>,
 }
 
@@ -433,6 +436,10 @@ impl Session<'_> {
         approved: Option<Vec<String>>,
     ) -> Result<(), CliError> {
         let started = Instant::now();
+        self.restart_needed |= changed.iter().any(|path| {
+            path.extension()
+                .is_none_or(|extension| extension != "schema")
+        });
         let changes = match check(self.args, self.global).await {
             Ok(changes) => {
                 self.database_down = false;
@@ -465,6 +472,26 @@ impl Session<'_> {
             return Ok(());
         }
 
+        if let (Some(server), false) = (&mut self.server, self.restart_needed) {
+            match server.update_schemas(destructive).await {
+                Outcome::Applied => {
+                    log::info(&format!(
+                        "{}  live in {:.1}s",
+                        headline(&changes, changed),
+                        started.elapsed().as_secs_f32()
+                    ));
+                    self.report_orphans(&changes);
+                    return Ok(());
+                }
+                Outcome::Refused { message } => {
+                    log::error(&message);
+                    log::detail(self.standing());
+                    return Ok(());
+                }
+                Outcome::RestartNeeded => {}
+            }
+        }
+
         if let Some(server) = self.server.take() {
             server.stop().await;
         }
@@ -473,9 +500,10 @@ impl Session<'_> {
             log::detail("Nothing is running. Fix the problem above and save.");
             return Ok(());
         }
+        self.restart_needed = false;
         if self.announced {
             log::info(&format!(
-                "{}  reloaded in {:.1}s",
+                "{}  restarted in {:.1}s",
                 headline(&changes, changed),
                 started.elapsed().as_secs_f32()
             ));
